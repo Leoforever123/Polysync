@@ -52,14 +52,14 @@ Windows 安装版：打开 `polysync-windows-amd64.msi`，安装后从开始菜�
 
 在页面底部或 Windows 托盘打开“版本与更新”，依次检查更新、下载安装包、安装并重启。正在同步或随传时会暂缓安装；升级保留配置和数据。该功能按需检查，不新增定时联网检查或常驻更新服务。当前仅 Windows x64 支持应用内安装；详见 [安装与更新](docs/installation-and-updates.md)。
 
-Linux 用户可从 [官网下载页](https://leoforever123.github.io/Polysync/#downloads) 或 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest) 点击下载 Ubuntu / Arch 安装包。下载后在所在目录打开终端：
+Arch x86_64 用户可[添加签名软件源](docs/linux-installation.md#添加-polysync-软件源)，之后使用 `sudo pacman -Syu` 更新。Ubuntu 和 Arch 用户也可从 [官网下载页](https://leoforever123.github.io/Polysync/#downloads)或 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest)下载安装包。在下载目录打开终端：
 
 ```sh
 sudo apt install ./polysync_0.5.3-1_amd64.deb           # Ubuntu x86_64
 sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst   # Arch x86_64
 ```
 
-Ubuntu ARM64 使用对应的 `_arm64.deb`。安装后可从应用菜单打开，或运行 `polysync -tray=false`。后台服务可选用 `systemctl --user enable --now polysync.service`，安装过程不会自动启用。Linux 更新使用新版安装包，卸载保留个人数据；完整命令、依赖与验证范围见 [Linux 安装与更新](docs/linux-installation.md)。
+Ubuntu ARM64 使用对应的 `_arm64.deb`。安装后可从应用菜单打开，或运行 `polysync -tray=false`。可用 `systemctl --user enable --now polysync.service` 启用后台服务。卸载保留个人数据。完整命令、依赖与验证范围见 [Linux 安装与更新](docs/linux-installation.md)。
 
 ## 命令行参数
 
@@ -194,7 +194,7 @@ node tests/ui.browser.cjs
 
 项目协作规范见 [AGENTS.md](AGENTS.md)。
 
-项目目前保留所有权利，未采用开源许可证，见 [LICENSE](LICENSE)。第三方组件继续适用各自许可证，Go 核心及构建工具声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。AUR 注册暂不可用，当前通过网页下载 Arch 包后使用 pacman 安装；尚不能通过 `yay -S polysync-bin` 安装。
+项目目前保留所有权利，未采用开源许可证，见 [LICENSE](LICENSE)。第三方组件继续适用各自许可证，Go 核心及构建工具声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。`polysync-bin` 的 AUR 配方仍待上架。
 ## 产品方案与实施记录
 
 - [跨平台技术设计与实现核对报告：后台、内存、UI 与待决策项](docs/cross-platform-design-review-2026-09-22.md)

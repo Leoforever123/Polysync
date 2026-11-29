@@ -1,6 +1,6 @@
 # Linux 安装与更新
 
-提供 Ubuntu amd64/arm64 的 `.deb`、Arch x86_64 的 `.pkg.tar.zst` 和离线 `PKGBUILD` 构建包。主入口是 [官网下载页](https://leoforever123.github.io/Polysync/#downloads) 或 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest)，点击对应平台即可下载。尚未发布到 APT 软件源、AUR 或发行版官方仓库。下面以 0.5.3、打包修订号 1 为例。
+Ubuntu amd64/arm64 提供 `.deb`。Arch x86_64 可添加 PolySync 的签名软件源，也可下载 `.pkg.tar.zst` 或离线 `PKGBUILD` 构建包。[官网下载页](https://leoforever123.github.io/Polysync/#downloads)和 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest)提供各平台安装包。以下手动下载示例使用 0.5.3、打包修订号 1。
 
 ## Ubuntu
 
@@ -15,7 +15,31 @@ sudo apt install ./polysync_0.5.3-1_amd64.deb
 
 ## Arch
 
-在网页点击 **Arch Linux** 下载 `.pkg.tar.zst`，不需要 AUR 账号或 yay。在下载目录打开终端，核对同批校验值后安装：
+### 添加 PolySync 软件源
+
+首次配置时下载 [PolySync 发布公钥](https://leoforever123.github.io/Polysync/arch/polysync.asc)，检查主密钥指纹为 `0040 B7C8 F12F D794 3C1C F593 FE52 BD69 1B7D 06D6`，再将它加入 pacman 的信任列表。
+
+```sh
+curl -fsSLo polysync.asc https://leoforever123.github.io/Polysync/arch/polysync.asc
+gpg --show-keys --with-fingerprint polysync.asc
+# 确认主密钥指纹匹配后再执行下一组命令。
+sudo pacman-key --add polysync.asc
+sudo pacman-key --lsign-key 0040B7C8F12FD7943C1CF593FE52BD691B7D06D6
+```
+
+在 `/etc/pacman.conf` 末尾添加以下内容。保留 `$arch` 原样，pacman 会按本机架构展开。
+
+```ini
+[polysync]
+SigLevel = Required
+Server = https://leoforever123.github.io/Polysync/arch/$arch
+```
+
+首次安装运行 `sudo pacman -Syu polysync`。已经用离线包安装的用户，直接运行 `sudo pacman -Syu` 即可接入，安装包名、设备配对和同步配置沿用。该命令之后也会检查 PolySync 的新版本。软件源目前提供 x86_64。
+
+### 手动下载或离线构建
+
+从官网下载 `.pkg.tar.zst`，核对同批校验值后在下载目录执行下列命令。
 
 ```sh
 sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst
@@ -27,7 +51,7 @@ sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst
 makepkg -si
 ```
 
-构建包包含带 SHA-256 的本地二进制载荷，可离线构建。它不是已经发布的 AUR 包；`yay -S polysync-bin` 或 `pacman -S polysync` 尚不可用。Arch ARM 不在本轮 Arch 包支持范围。通过网页下载的包由 pacman 管理，卸载可用 `sudo pacman -R polysync`，更新时再次从网页下载新版并安装。
+构建包包含带 SHA-256 的本地二进制载荷，可离线构建。通过网页下载的包也由 pacman 管理，卸载可用 `sudo pacman -R polysync`。可添加上面的软件源，或按同样方式下载新版安装包覆盖升级。
 
 ### AUR 发布准备
 
@@ -83,7 +107,7 @@ journalctl --user -u polysync.service
 
 ## 更新与卸载
 
-先等待同步和随传任务完成，再停止当前实例。升级使用下载的新 `.deb` 或 Arch 包，命令与安装相同；应用不会自行覆盖包管理器管理的文件。
+先等待同步和随传任务完成，再停止当前实例。已添加 PolySync 软件源的 Arch 用户用 `sudo pacman -Syu` 升级。手动安装的用户可下载新版 `.deb` 或 Arch 包，按安装时的命令升级。
 
 ```sh
 systemctl --user stop polysync.service
@@ -92,7 +116,7 @@ systemctl --user daemon-reload
 systemctl --user start polysync.service
 ```
 
-尚未建立 APT 软件源或 AUR 发布通道，因此当前不能依靠系统常规升级发现 PolySync 新版本。已启动的进程需要重启后才会使用新程序；包不会强制重启所有用户的同步服务。
+Ubuntu 的 APT 软件源和 AUR 发布通道尚未启用。已启动的进程需要重启后才会使用新程序。安装包不会强制重启同步服务。
 
 卸载前停止服务并取消登录启动：
 
@@ -104,6 +128,21 @@ systemctl --user daemon-reload
 ```
 
 卸载只移除安装包拥有的程序、菜单和服务文件。设备身份、配对、工作区、随传暂存及用户同步文件不会被包删除；清理个人数据是独立操作。若曾用自定义 `-data-dir`，新实例必须继续使用同一目录。
+
+## Arch 软件源维护
+
+正式 Release 完成后，Pages 工作流取回最新稳定版的 Arch 包，核对 GitHub 发行件的 SHA-256，用 GnuPG 签署包和 `repo-add` 生成的索引，再把它们与官网一起发布。构建用标签不会触发软件源部署。
+
+`github-pages` 环境的 `ARCH_SIGNING_KEY` 仅保存用于发布的签名子密钥，格式为 `gpg --export-secret-subkeys` 输出的 Base64。主私钥和撤销证书单独保管。仓库内的 `packaging/arch/polysync.asc` 是公开证书。签名子密钥到期前，用原主密钥创建替代子密钥，更新环境密钥和公开证书，并通知已接入的用户重新导入更新后的公钥。
+
+以下回归用两个独立进程真正配对，在临时 pacman 根目录用 `-Syu` 覆盖安装，检查配对、同步设置、升级后再次同步和文件历史。传入本地仓库目录时，也检查拒绝损坏的仓库签名和安装包。`--old-dir` 需包含旧版 Arch 安装包及其 Linux 校验文件。
+
+```sh
+python3 tests/linux-packaging.integration.py \
+  --old-dir /path/to/v0.4.0 --old-version 0.4.0 --new-version 0.5.3 \
+  --arch-repo https://leoforever123.github.io/Polysync/arch/x86_64 \
+  --arch-key packaging/arch/polysync.asc
+```
 
 ## 本地构建
 

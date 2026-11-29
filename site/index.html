@@ -166,7 +166,7 @@
       <p id="no-platform-download" role="status" hidden>这个版本暂未提供所选平台的安装包。可切换平台，或查看<a href="https://github.com/Leoforever123/Polysync/releases">其他版本</a>。</p>
       <p class="android-note" data-note="android"><span id="android-note">已安装预览版可以直接更新，保留配对和工作区。使用 dev.4 的设备需重新配对，需要的文件可从旧应用导出。</span> 卸载会删除该应用工作区中的文件，请先导出需要保留的文件。</p>
       <details class="download-notes"><summary>安装、更新与校验</summary>
-        <p data-note="linux"><b>Arch Linux：</b>点击上方安装包下载，在下载目录打开终端，运行 <code data-install="arch-x86_64">sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst</code>，然后从应用菜单打开。无需注册 AUR。</p>
+        <p data-note="linux"><b>Arch Linux：</b><a href="https://github.com/Leoforever123/Polysync/blob/main/docs/linux-installation.md#添加-polysync-软件源">添加签名软件源</a>后，可用 <code>sudo pacman -Syu</code> 随系统更新。也可以下载上方安装包，在下载目录运行 <code data-install="arch-x86_64">sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst</code>。</p>
         <p data-note="linux"><b>Ubuntu：</b>下载与你的架构匹配的 DEB，双击安装。也可在终端输入 <code>sudo apt install ./</code> 后接下载的文件名。</p>
         <p data-note="windows linux mac"><b>桌面端更新：</b>等待同步和随传完成，再退出旧程序。用原安装渠道升级可保留配对和文件。</p>
         <p data-note="windows"><b>Windows：</b>推荐 MSI 安装包；<a data-portable="true" data-asset="polysync-windows-amd64.exe" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-windows-amd64.exe">免安装 EXE</a> 也可下载。</p>

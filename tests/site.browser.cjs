@@ -38,6 +38,9 @@ const server = http.createServer((req, res) => {
     const arch = page.locator('[data-package="arch-x86_64"]');
     assert.match(await arch.getAttribute('href'), /polysync-0.4.0-1-x86_64.pkg.tar.zst$/);
     assert.match(await page.locator('[data-install="arch-x86_64"]').innerText(), /sudo pacman -U/);
+    const archSource = page.getByRole('link', { name: '添加签名软件源' });
+    assert.equal(await archSource.isVisible(), true);
+    assert.match(await archSource.getAttribute('href'), /docs\/linux-installation\.md#/);
     assert.match(await page.locator('[data-portable="true"]').getAttribute('href'), /\.exe$/);
     await page.route('**/releases/download/**', route => route.fulfill({contentType: 'application/octet-stream', headers: {'Content-Disposition': 'attachment; filename="polysync-0.4.0-1-x86_64.pkg.tar.zst"'}, body: 'download fixture'}));
     await arch.focus();

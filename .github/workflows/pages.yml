@@ -6,6 +6,11 @@ on:
     paths:
       - "site/**"
       - ".github/workflows/pages.yml"
+      - "packaging/arch/**"
+      - "scripts/build-arch-repo.sh"
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -15,10 +20,17 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.event == 'push' &&
+         startsWith(github.event.workflow_run.head_branch, 'v')))
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -26,8 +38,45 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
       - name: Configure Pages
         uses: actions/configure-pages@v5
+      - name: Fetch the current Arch package
+        id: arch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/polysync-arch.XXXXXXXX")
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$work/release.json"
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$work/release.json")
+          pkg="polysync-${tag#v}-1-x86_64.pkg.tar.zst"
+          digest=$(jq -er --arg pkg "$pkg" '.assets[] | select(.name == $pkg) | .digest | select(test("^sha256:[a-f0-9]{64}$"))' "$work/release.json")
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$pkg" -o "$work/$pkg"
+          (cd "$work" && printf '%s  %s\n' "${digest#sha256:}" "$pkg" | sha256sum -c -)
+          printf 'work=%s\npackage=%s\n' "$work" "$pkg" >> "$GITHUB_OUTPUT"
+      - name: Sign the Arch package and indexes
+        shell: bash
+        env:
+          WORK: ${{ steps.arch.outputs.work }}
+          PACKAGE: ${{ steps.arch.outputs.package }}
+          ARCH_SIGNING_KEY: ${{ secrets.ARCH_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          : "${ARCH_SIGNING_KEY:?Configure the Arch signing subkey in the github-pages environment}"
+          printf '%s' "$ARCH_SIGNING_KEY" | docker run --rm --network=none --interactive \
+            --user "$(id -u):$(id -g)" --volume "$PWD:/src:ro" --volume "$WORK:/work" \
+            archlinux:base-devel bash -euo pipefail -c '
+              export GNUPGHOME=$(mktemp -d)
+              base64 --decode | gpg --batch --import
+              bash /src/scripts/build-arch-repo.sh "/work/$1" /src/packaging/arch/polysync.asc /work/x86_64
+            ' _ "$PACKAGE"
+          install -Dm644 packaging/arch/polysync.asc site/arch/polysync.asc
+          mv "$WORK/x86_64" site/arch/x86_64
       - name: Upload site
         uses: actions/upload-pages-artifact@v3
         with:

@@ -5,16 +5,21 @@ Run as a regular Linux user with unshare -Ur support. Supply two independently
 built package directories and the application versions to install and upgrade.
 """
 import argparse
+from contextlib import ExitStack, contextmanager
+from functools import partial
 import hashlib
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
 import tarfile
 import tempfile
+from threading import Thread
 import time
 import urllib.error
 import urllib.request
@@ -208,13 +213,175 @@ def lifecycle(kind, old, old_version, new, new_version, root):
     print(f"PASS {kind}: install, run, upgrade, restart/port release, identity/pairing/share retention, uninstall preserves files")
 
 
+def local_api(ui, endpoint, body=None):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{ui}/api/{endpoint}",
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+
+def eventually(check):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(.1)
+    raise AssertionError("Timed out waiting for the paired devices to synchronize")
+
+
+@contextmanager
+def serve_repository(directory):
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=directory)) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def check_invalid_repository(source, base, conf, options, root):
+    for asset, error in [("polysync.db.sig", "invalid or corrupted database"),
+                         (next(Path(source).glob("*.pkg.tar.zst")).name, "invalid or corrupted package")]:
+        damaged = root / "damaged-repository"
+        shutil.copytree(source, damaged)
+        with (damaged / asset).open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            last = stream.read(1)
+            stream.seek(-1, os.SEEK_END)
+            stream.write(bytes([last[0] ^ 1]))
+        with serve_repository(damaged) as address:
+            conf.write_text(options + f"\n[polysync]\nServer = {address}\n")
+            result = subprocess.run([str(arg) for arg in (*base, "-Syyu")], capture_output=True,
+                                    text=True, env=dict(os.environ, LC_ALL="C"))
+            assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
+        shutil.rmtree(damaged)
+        print(f"PASS rejected tampered {asset}")
+
+
+def verify_arch_repository(old, old_version, new_version, source, public_key, root):
+    cache, db = root / "package-cache", root / "package-db"
+    cache.mkdir()
+    db.mkdir()
+    conf, keyring = root / "pacman.conf", root / "pacman-keyring"
+    hooks = root / "empty-hooks"
+    hooks.mkdir()
+    keyring.mkdir(mode=0o700)
+    base = ["unshare", "-Ur", "pacman", "--root", root, "--dbpath", db, "--config", conf,
+            "--cachedir", cache, "--hookdir", hooks, "--gpgdir", keyring, "--logfile", root / "pacman.log",
+            "--noconfirm"]
+    options = "[options]\nArchitecture = x86_64\nSigLevel = Required\nLocalFileSigLevel = Optional\n"
+    conf.write_text(options)
+    run(*base, "-U", old)
+    binary = root / "usr/bin/polysync"
+    original = hashlib.sha256(binary.read_bytes()).digest()
+    assert run(binary, "-version", capture_output=True, text=True).stdout.strip() == f"PolySync {old_version}"
+    ui, tcp, peer_ui, peer_tcp = (port() for _ in range(4))
+    data, peer_data = root / "personal/config", root / "peer/config"
+    folder, peer_folder = root / "personal/files", root / "peer/files"
+    folder.mkdir(parents=True)
+    peer_folder.mkdir(parents=True)
+    (folder / "keep.txt").write_text("paired before upgrading")
+    config = data / "config.json"
+
+    with ExitStack() as stack:
+        log, peer_log = (stack.enter_context((root / name).open("wb")) for name in ("app.log", "peer.log"))
+        # A running copy of the old executable remains the other end of the TLS pair.
+        peer = start(binary, peer_data, root / "peer/cache", peer_ui, peer_tcp, peer_log)
+        stack.callback(stop, peer)
+        app = start(binary, data, root / "personal/cache", ui, tcp, log)
+        try:
+            peer_id = local_api(peer_ui, "status")["device"]["id"]
+            session = local_api(ui, "pair/start", {"address": f"127.0.0.1:{peer_tcp}"})["sessionId"]
+            request = eventually(lambda: local_api(peer_ui, "status").get("pairingRequests"))[0]
+            local_api(peer_ui, f"pair/requests/{request['id']}/approve", {})
+            code = eventually(lambda: local_api(peer_ui, "status")["pairingRequests"][0].get("code"))
+            local_api(ui, "pair/confirm", {"sessionId": session, "code": code})
+            share = local_api(ui, "shares/invite", {"deviceId": peer_id, "name": "Arch upgrade",
+                              "path": str(folder), "autoSync": False, "intervalSeconds": 30})["id"]
+            invite = eventually(lambda: local_api(peer_ui, "status").get("shareInvitations"))[0]
+            local_api(peer_ui, f"share-invitations/{invite['id']}/accept", {"path": str(peer_folder), "autoSync": False})
+            synced = peer_folder / "keep.txt"
+            eventually(lambda: synced.is_file() and synced.read_text() == "paired before upgrading")
+        finally:
+            stop(app)
+        check_released(ui, tcp)
+        before = json.loads(config.read_text())
+        assert before["pairedDevices"][0]["id"] == peer_id
+        assert before["shares"][0]["id"] == share
+
+        key = run("gpg", "--homedir", keyring, "--with-colons", "--show-keys", public_key,
+                  capture_output=True, text=True).stdout.splitlines()
+        fingerprint = next(record.split(":")[9] for record in key if record.startswith("fpr:"))
+        key_tool = ["unshare", "-Ur", "pacman-key", "--gpgdir", keyring]
+        run(*key_tool, "--init")
+        run(*key_tool, "--add", public_key)
+        run(*key_tool, "--lsign-key", fingerprint)
+
+        # Strict repository policy applies to both package and database signatures.
+        if not source.startswith("https://"):
+            check_invalid_repository(source, base, conf, options, root)
+            for file in cache.glob("*pkg.tar.zst*"):
+                file.unlink()
+        address = source if source.startswith("https://") else stack.enter_context(serve_repository(source))
+        conf.write_text(options + f"\n[polysync]\nSigLevel = Required\nServer = {address}\n")
+        # Force-refresh after the deliberately damaged endpoint, which served the same timestamps.
+        if not source.startswith("https://"):
+            for file in (db / "sync").glob("polysync.db*"):
+                file.unlink()
+        run(*base, "-Syu")
+        assert run(*base, "-Q", "polysync", capture_output=True, text=True).stdout.strip() == f"polysync {new_version}-1"
+        assert hashlib.sha256(binary.read_bytes()).digest() != original
+        assert run(binary, "-version", capture_output=True, text=True).stdout.strip() == f"PolySync {new_version}"
+        app = start(binary, data, root / "personal/cache", ui, tcp, log)
+        try:
+            after = json.loads(config.read_text())
+            for field in ("deviceId", "identityPrivateKey", "identityPublicKey", "pairedDevices"):
+                assert after[field] == before[field], f"pacman -Syu changed {field}"
+            for field in ("id", "name", "path", "peerDeviceId", "state", "autoSync", "intervalSeconds"):
+                assert after["shares"][0][field] == before["shares"][0][field], f"pacman -Syu changed share {field}"
+            assert (folder / "keep.txt").read_text() == "paired before upgrading"
+            (peer_folder / "keep.txt").write_text("edited by the existing peer after upgrading")
+            local_api(ui, f"shares/{share}/sync", {})
+            eventually(lambda: (folder / "keep.txt").read_text() == "edited by the existing peer after upgrading")
+            assert list((data / "history" / share).rglob("keep.txt")), "No history after an incoming replacement"
+        finally:
+            stop(app)
+        check_released(ui, tcp)
+    print(f"PASS signed Arch repository: pacman -Syu {old_version} → {new_version}, same TLS pair and folder settings, post-upgrade sync and history verified")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old-dir", type=Path, required=True)
-    parser.add_argument("--new-dir", type=Path, required=True)
+    parser.add_argument("--new-dir", type=Path)
     parser.add_argument("--old-version", default="0.4.0")
     parser.add_argument("--new-version", default="0.4.1")
+    parser.add_argument("--arch-repo", help="signed repository directory or HTTPS URL")
+    parser.add_argument("--arch-key", type=Path, help="trusted release public key")
     args = parser.parse_args()
+    if args.arch_repo:
+        if not args.arch_key:
+            parser.error("--arch-repo requires --arch-key")
+        old = args.old_dir.resolve() / f"polysync-{args.old_version}-1-x86_64.pkg.tar.zst"
+        manifest = args.old_dir / f"SHA256SUMS-linux-{args.old_version}-1-all.txt"
+        checksums = {name: digest for digest, name in map(str.split, manifest.read_text().splitlines())}
+        assert hashlib.sha256(old.read_bytes()).hexdigest() == checksums[old.name]
+        with tempfile.TemporaryDirectory(prefix="polysync-arch-repo-test-") as temporary:
+            verify_arch_repository(old, args.old_version, args.new_version, args.arch_repo,
+                                   args.arch_key.resolve(), Path(temporary))
+        return
+    if not args.new_dir:
+        parser.error("--new-dir is required without --arch-repo")
     verify_artifacts(args.old_dir.resolve(), args.old_version)
     run("unshare", "-Ur", "true")
     with tempfile.TemporaryDirectory(prefix="polysync-package-test-") as temporary:
