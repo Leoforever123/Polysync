@@ -14,6 +14,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -78,9 +79,27 @@ jobs:
           install -Dm644 packaging/arch/polysync.asc site/arch/polysync.asc
           mv "$WORK/x86_64" site/arch/x86_64
       - name: Upload site
+        id: upload
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
+      - name: Wait for Pages artifact registration
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          : "${ARTIFACT_ID:?Missing Pages artifact identifier}"
+          for attempt in {1..15}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" |
+              jq -e --arg id "$ARTIFACT_ID" 'any(.artifacts[]; (.id | tostring) == $id and (.expired | not))' >/dev/null; then
+              exit 0
+            fi
+            sleep 3
+          done
+          echo 'The uploaded artifact is not visible to GitHub Pages' >&2
+          exit 1
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
