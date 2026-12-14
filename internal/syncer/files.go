@@ -198,8 +198,10 @@ func WriteResolvedStream(ctx context.Context, root, relative, historyRoot string
 		return err
 	}
 	defer dir.Remove(tmpPath)
+	bufPtr := ioBufferPool.Get().(*[]byte)
+	defer ioBufferPool.Put(bufPtr)
 	hash := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(tmp, hash), &contextReader{ctx: ctx, reader: io.LimitReader(input, size+1)}, make([]byte, 64<<10))
+	n, err := io.CopyBuffer(io.MultiWriter(tmp, hash), &contextReader{ctx: ctx, reader: io.LimitReader(input, size+1)}, (*bufPtr)[:64<<10])
 	if err != nil {
 		tmp.Close()
 		return err
@@ -294,7 +296,9 @@ func archiveExisting(ctx context.Context, root *os.Root, relative, historyRoot, 
 	if scannedHash != "" {
 		writer = io.MultiWriter(output, hash)
 	}
-	if _, err := io.Copy(writer, &contextReader{ctx: ctx, reader: input}); err != nil {
+	bufPtr := ioBufferPool.Get().(*[]byte)
+	defer ioBufferPool.Put(bufPtr)
+	if _, err := io.CopyBuffer(writer, &contextReader{ctx: ctx, reader: input}, *bufPtr); err != nil {
 		output.Close()
 		_ = os.Remove(destination)
 		return err

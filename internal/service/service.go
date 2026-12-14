@@ -50,6 +50,10 @@ type Service struct {
 	shareInvitations   map[string]model.ShareInvitation
 	inboundSlots       chan struct{}
 	pairSources        map[string]pairRate
+	localAddrMu        sync.Mutex
+	cachedLocalAddrs   []string
+	cachedLocalPort    int
+	cachedLocalUntil   time.Time
 }
 
 func New(dataStore *store.Store) *Service {
@@ -151,11 +155,7 @@ func (s *Service) Stop() {
 		_ = s.listener.Close()
 	}
 	s.wg.Wait()
-	for _, task := range s.transfers.List() {
-		if transferActive(task.State) {
-			_ = s.transfers.Cancel(task.ID)
-		}
-	}
+	s.transfers.cancelAllActive()
 }
 
 func (s *Service) ListenPort() int { return s.listenPort }
@@ -173,7 +173,8 @@ func (s *Service) Statuses() map[string]model.RuntimeStatus {
 func (s *Service) Activities() []model.Activity {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	result := append([]model.Activity(nil), s.activities...)
+	result := make([]model.Activity, len(s.activities))
+	copy(result, s.activities)
 	return result
 }
 
@@ -220,10 +221,15 @@ func (s *Service) updateStatus(id string, update func(*model.RuntimeStatus)) {
 func (s *Service) log(level, shareID, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.activities = append([]model.Activity{{Time: time.Now(), ShareID: shareID, Level: level, Message: message}}, s.activities...)
-	if len(s.activities) > 200 {
-		s.activities = s.activities[:200]
+	const maxActivities = 200
+	if len(s.activities) == 0 && cap(s.activities) == 0 {
+		s.activities = make([]model.Activity, 0, 32)
 	}
+	if len(s.activities) < maxActivities {
+		s.activities = append(s.activities, model.Activity{})
+	}
+	copy(s.activities[1:], s.activities)
+	s.activities[0] = model.Activity{Time: time.Now(), ShareID: shareID, Level: level, Message: message}
 }
 
 func (s *Service) acceptLoop(ctx context.Context) {

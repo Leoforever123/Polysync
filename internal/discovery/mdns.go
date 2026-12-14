@@ -17,7 +17,11 @@ import (
 	"polysync/internal/model"
 )
 
-const serviceName = "_polysync._tcp"
+const (
+	serviceName      = "_polysync._tcp"
+	maxNearbyDevices = 128
+	nearbyRetention  = 15 * time.Minute
+)
 
 type Service struct {
 	external bool
@@ -164,10 +168,30 @@ func (s *Service) update(entry *zeroconf.ServiceEntry) {
 	if len(addresses) == 0 {
 		return
 	}
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.external {
+		for existingID, existing := range s.nearby {
+			if existingID != id && now.Sub(existing.LastSeen) > nearbyRetention {
+				delete(s.nearby, existingID)
+			}
+		}
+		if _, exists := s.nearby[id]; !exists && len(s.nearby) >= maxNearbyDevices {
+			var oldestID string
+			var oldestTime time.Time
+			for existingID, existing := range s.nearby {
+				if oldestID == "" || existing.LastSeen.Before(oldestTime) {
+					oldestID, oldestTime = existingID, existing.LastSeen
+				}
+			}
+			if oldestID != "" {
+				delete(s.nearby, oldestID)
+			}
+		}
+	}
 	s.nearby[id] = model.NearbyDevice{
-		ID: id, Name: values["name"], PublicKey: values["key"], Fingerprint: values["fp"], Addresses: addresses, LastSeen: time.Now(), Online: true,
+		ID: id, Name: values["name"], PublicKey: values["key"], Fingerprint: values["fp"], Addresses: addresses, LastSeen: now, Online: true,
 	}
 }
 

@@ -7,11 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"polysync/internal/model"
 )
 
 const maxFrameSize = 128 << 20
+
+var framerBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256*1024)
+		return &buf
+	},
+}
 
 type Hello struct {
 	Type       string `json:"type"`
@@ -179,6 +187,9 @@ func (f *Framer) CopyFrom(reader io.Reader, size int64) error {
 	if size < 0 {
 		return errors.New("negative payload size")
 	}
+	if size == 0 {
+		return f.writer.Flush()
+	}
 	if _, err := io.CopyN(f.writer, reader, size); err != nil {
 		return err
 	}
@@ -189,6 +200,17 @@ func (f *Framer) CopyTo(writer io.Writer, size int64) error {
 	if size < 0 {
 		return errors.New("negative payload size")
 	}
-	_, err := io.CopyN(writer, f.reader, size)
-	return err
+	if size == 0 {
+		return nil
+	}
+	bufPtr := framerBufferPool.Get().(*[]byte)
+	written, err := io.CopyBuffer(writer, io.LimitReader(f.reader, size), *bufPtr)
+	framerBufferPool.Put(bufPtr)
+	if err != nil {
+		return err
+	}
+	if written != size {
+		return io.EOF
+	}
+	return nil
 }

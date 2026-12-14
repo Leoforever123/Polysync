@@ -2,9 +2,13 @@ package discovery
 
 import (
 	"encoding/base64"
+	"fmt"
+	"net"
 	"polysync/internal/model"
 	"testing"
 	"time"
+
+	"github.com/grandcat/zeroconf"
 )
 
 func TestExternalDiscoveryFoundLostAndValidation(t *testing.T) {
@@ -39,4 +43,23 @@ func TestExternalDiscoveryFoundLostAndValidation(t *testing.T) {
 		t.Fatal("lost device retained")
 	}
 	s.Close()
+}
+
+func TestMDNSUpdatePrunesExpiredAndBoundsCapacity(t *testing.T) {
+	s := &Service{deviceID: "self", nearby: make(map[string]model.NearbyDevice)}
+	staleTime := time.Now().Add(-nearbyRetention - time.Minute)
+	s.nearby["expired"] = model.NearbyDevice{ID: "expired", Name: "Old", PublicKey: "k", Addresses: []string{"192.168.1.9:45123"}, LastSeen: staleTime}
+	for i := range maxNearbyDevices + 10 {
+		entry := zeroconf.NewServiceEntry(fmt.Sprintf("inst-%d", i), serviceName, "local.")
+		entry.Port = 45123
+		entry.AddrIPv4 = []net.IP{net.IPv4(192, 168, byte(1+i/200), byte(2+i%200))}
+		entry.Text = []string{fmt.Sprintf("id=peer-%03d", i), fmt.Sprintf("name=Peer %03d", i), "key=pubkey"}
+		s.update(entry)
+	}
+	if _, ok := s.Device("expired"); ok {
+		t.Fatal("expired mDNS peer was not pruned")
+	}
+	if len(s.nearby) > maxNearbyDevices {
+		t.Fatalf("expected nearby map bounded to %d, got %d", maxNearbyDevices, len(s.nearby))
+	}
 }

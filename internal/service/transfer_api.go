@@ -15,9 +15,16 @@ import (
 	"time"
 )
 
+type transfersResponse struct {
+	Tasks    []TransferTask   `json:"tasks"`
+	Settings TransferSettings `json:"settings"`
+	MaxFiles int              `json:"maxFiles"`
+	MaxBytes int64            `json:"maxBytes"`
+}
+
 func (s *Service) transferRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/transfers", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"tasks": s.transfers.List(), "settings": s.transfers.Settings(), "maxFiles": transferMaxFiles, "maxBytes": transferMaxBytes})
+		writeJSONCached(w, r, transfersResponse{Tasks: s.transfers.List(), Settings: s.transfers.Settings(), MaxFiles: transferMaxFiles, MaxBytes: transferMaxBytes})
 	})
 	mux.HandleFunc("PUT /api/transfer-settings", func(w http.ResponseWriter, r *http.Request) {
 		var input TransferSettings
@@ -118,6 +125,21 @@ func (s *Service) transferRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
+	mux.HandleFunc("POST /api/transfers/{id}/open-dir", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.OpenTransferDir(r.PathValue("id")); err != nil {
+			writeAPIError(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/transfers/{id}/save-all", func(w http.ResponseWriter, r *http.Request) {
+		dir, saved, cancelled, err := s.SaveAllTransferFiles(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeAPIError(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"directory": dir, "saved": saved, "cancelled": cancelled})
+	})
 }
 func (s *Service) SaveTransferFile(id string, index int) (string, error) {
 	ctx, done, err := s.beginTransferWork(s.ctx)
@@ -146,6 +168,27 @@ func (s *Service) SaveTransferFile(id string, index int) (string, error) {
 	}
 	return path, nil
 }
+func openDirectory(path string) error {
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return errors.New("文件夹不存在或无法访问")
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("explorer.exe", path)
+	case "darwin":
+		cmd = exec.Command("open", path)
+	default:
+		cmd = exec.Command("xdg-open", path)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
 func (s *Service) OpenTransferFile(id string, index int) error {
 	task, err := s.transfers.Task(id)
 	if err != nil {
@@ -159,20 +202,75 @@ func (s *Service) OpenTransferFile(id string, index int) error {
 		return errors.New("暂存文件已不存在")
 	}
 	f.Close()
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("explorer.exe", task.StorageDir)
-	case "darwin":
-		cmd = exec.Command("open", task.StorageDir)
-	default:
-		cmd = exec.Command("xdg-open", task.StorageDir)
-	}
-	if err := cmd.Start(); err != nil {
+	return openDirectory(task.StorageDir)
+}
+
+func (s *Service) OpenTransferDir(id string) error {
+	task, err := s.transfers.Task(id)
+	if err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	return openDirectory(task.StorageDir)
+}
+
+func uniqueSavePath(dir, name string) (string, error) {
+	base := filepath.Base(name)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	candidate := filepath.Join(dir, base)
+	for i := 1; i <= 9999; i++ {
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		}
+		candidate = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+	}
+	return "", errors.New("目标目录同名文件过多")
+}
+
+func (s *Service) SaveAllTransferFiles(ctx context.Context, id string) (string, int, bool, error) {
+	ctx, done, err := s.beginTransferWork(ctx)
+	if err != nil {
+		return "", 0, false, err
+	}
+	defer done()
+	task, err := s.transfers.Task(id)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if task.Direction != "receive" {
+		return "", 0, false, errors.New("仅支持另存已接收的任务")
+	}
+	var ready []int
+	for i, file := range task.Files {
+		if file.State != "complete" {
+			continue
+		}
+		f, e := transferFileOpen(task, i)
+		if e != nil {
+			continue
+		}
+		f.Close()
+		ready = append(ready, i)
+	}
+	if len(ready) == 0 {
+		return "", 0, false, errors.New("没有可另存的暂存文件")
+	}
+	dir, cancelled, err := pickFolder(ctx)
+	if err != nil || cancelled {
+		return "", 0, cancelled, err
+	}
+	saved := 0
+	for _, index := range ready {
+		dest, err := uniqueSavePath(dir, task.Files[index].Name)
+		if err != nil {
+			return dir, saved, false, err
+		}
+		if err := s.transfers.saveCopyContext(ctx, id, index, dest, false); err != nil {
+			return dir, saved, false, err
+		}
+		saved++
+	}
+	return dir, saved, false, nil
 }
 func chooseTransferSave(ctx context.Context, name string) (string, error) {
 	var cmd *exec.Cmd

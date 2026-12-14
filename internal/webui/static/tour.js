@@ -5,10 +5,10 @@ const tourSteps = [
   { target: "#add-share", title: "添加要同步的文件夹", text: "配对完成后，点击「添加同步」，选好本地文件夹和目标设备，点击「发送邀请」。默认共同编辑，也可以让对方仅接收更新。" },
   { target: "#share-list", title: "在另一台电脑接受邀请", text: "发送后，这里会显示「等待对方接受邀请」。请在另一台电脑的 PolySync 页面点击邀请中的「选择文件夹」，选好对应的本地文件夹，再点击「接受并同步」，开始首次同步。" },
   { target: "#share-list", title: "在这里查看和管理同步", text: "文件夹卡片显示同步进度、上次同步时间或失败原因。可以点击「立即同步」，也可以用「自动」开关控制定时检查。尚未添加文件夹时，这里会显示添加入口。" },
-  { target: "#workspace-nav", title: "同步，或只是随手传", text: "「同步」让文件夹持续保持一致；「随传」用于临时发送文件，已配对设备自动接收，在工作台另存即可。" },
+  { target: ".workspace-nav > div", title: "同步，或只是随手传", text: "「同步」让文件夹持续保持一致；「随传」用于临时发送文件，已配对设备自动接收，在工作台另存即可。" },
   { target: "#background-note", title: "关掉页面，后台仍在", text: "Windows 右下角的 PolySync 图标是后台入口：双击打开页面，右键可立即同步、发送文件或退出应用。上传交给后台后，关掉页面也能继续发送。" }
 ];
-const tourState = { index: -1, returnFocus: null, key: "polysync-tour-v1" };
+const tourState = { index: -1, returnFocus: null, key: "polysync-tour-v1", raf: 0 };
 function tourStorage(value) { try { if (value) localStorage.setItem(tourState.key, value); return localStorage.getItem(tourState.key); } catch { return null; } }
 function renderTourInvite() {
   const newWorkspace = state.data && !state.data.shares?.length && !state.data.pairedDevices?.length;
@@ -22,25 +22,60 @@ function tourTarget(step) {
 }
 function positionTour() {
   if (tourState.index < 0) return;
-  const rect = tourTarget(tourSteps[tourState.index]).getBoundingClientRect();
+  const target = tourTarget(tourSteps[tourState.index]);
+  if (!target) return;
+  const rect = target.getBoundingClientRect();
   const spotlight = $("#tour-spotlight"), bubble = $("#tour-bubble");
-  Object.assign(spotlight.style, { left: rect.left - 6 + "px", top: rect.top - 6 + "px", width: rect.width + 12 + "px", height: rect.height + 12 + "px" });
-  const width = bubble.offsetWidth, height = bubble.offsetHeight, gap = 18;
-  const top = rect.bottom + gap + height <= innerHeight - 12 ? rect.bottom + gap : rect.top - gap - height;
-  Object.assign(bubble.style, { left: Math.max(12, Math.min(innerWidth - width - 12, rect.left)) + "px", top: Math.max(12, Math.min(innerHeight - height - 12, top)) + "px" });
+  const pad = 6;
+  Object.assign(spotlight.style, { left: rect.left - pad + "px", top: rect.top - pad + "px", width: rect.width + pad * 2 + "px", height: rect.height + pad * 2 + "px" });
+  const width = bubble.offsetWidth, height = bubble.offsetHeight, gap = 22, margin = 12;
+  const below = rect.bottom + pad + gap;
+  const above = rect.top - pad - gap - height;
+  let top;
+  if (below + height <= innerHeight - margin) top = below;
+  else if (above >= margin) top = above;
+  else top = Math.max(margin, Math.min(innerHeight - height - margin, rect.bottom > innerHeight / 2 ? margin : innerHeight - height - margin));
+  const left = Math.max(margin, Math.min(innerWidth - width - margin, rect.left));
+  Object.assign(bubble.style, { left: left + "px", top: top + "px" });
+}
+function ensureTourRoom(target) {
+  const bubble = $("#tour-bubble");
+  if (!target || !bubble) return;
+  const rect = target.getBoundingClientRect();
+  const pad = 6, gap = 22, margin = 12, height = bubble.offsetHeight;
+  const fitsBelow = rect.bottom + pad + gap + height <= innerHeight - margin;
+  const fitsAbove = rect.top - pad - gap - height >= margin;
+  if (fitsBelow || fitsAbove) return;
+  if (rect.height + pad * 2 + gap + height + margin * 2 <= innerHeight) {
+    const desiredTop = margin + pad;
+    window.scrollBy({ top: rect.top - desiredTop, behavior: "instant" });
+    const after = target.getBoundingClientRect();
+    if (after.bottom + pad + gap + height > innerHeight - margin) {
+      const desiredBottom = innerHeight - margin - pad;
+      window.scrollBy({ top: after.bottom - desiredBottom, behavior: "instant" });
+    }
+  }
 }
 function showTourStep(index) {
   tourState.index = index;
   const step = tourSteps[index];
   $("#tour-title").textContent = step.title;
-  $("#tour-copy").textContent = step.target === "#background-note" && state.data && !state.data.trayEnabled ? "关闭页面后服务仍在运行。如果从终端启动，回到终端按 Ctrl+C 退出。上传交给后台后，可以放心关闭页面。" : step.text;
+  let copy = step.text;
+  if (step.target === "#add-share" && $("#add-share").hidden) {
+    copy = "配对完成后，点击「添加同步文件夹」，选好本地文件夹和目标设备，点击「发送邀请」。默认共同编辑，也可以让对方仅接收更新。";
+  } else if (step.target === "#background-note" && state.data && !state.data.trayEnabled) {
+    copy = "关闭页面后服务仍在运行。如果从终端启动，回到终端按 Ctrl+C 退出。上传交给后台后，可以放心关闭页面。";
+  }
+  $("#tour-copy").textContent = copy;
   $("#tour-count").textContent = (index + 1) + " / " + tourSteps.length;
   $("#tour-prev").disabled = index === 0;
   $("#tour-next").textContent = index === tourSteps.length - 1 ? "开始使用" : "下一步";
   tourState.observer?.disconnect();
-  if (typeof ResizeObserver !== "undefined") { tourState.observer = new ResizeObserver(positionTour); tourState.observer.observe(tourTarget(step)); }
-  tourTarget(step).scrollIntoView({ block: "center", behavior: "instant" });
-  positionTour(); requestAnimationFrame(positionTour);
+  const target = tourTarget(step);
+  if (typeof ResizeObserver !== "undefined" && target) { tourState.observer = new ResizeObserver(positionTour); tourState.observer.observe(target); }
+  target?.scrollIntoView({ block: "center", behavior: "instant" });
+  ensureTourRoom(target);
+  positionTour(); requestAnimationFrame(() => { ensureTourRoom(target); positionTour(); });
   $("#tour-next").focus({ preventScroll: true });
 }
 function startTour() {
@@ -57,8 +92,8 @@ function endTour(status = "skipped") {
   tourStorage(status);
   tourState.observer?.disconnect();
   tourState.index = -1; $("#tour-layer").hidden = true; $(".shell").inert = false;
-  $("#tour-invite").hidden = true;
-  setWorkspace(tourState.workspace);
+  setWorkspace(tourState.workspace || "sync");
+  renderTourInvite();
   const target = tourState.returnFocus;
   if (target?.isConnected && target.getClientRects().length) target.focus(); else $("#help-tour").focus();
   if (location.hash === "#tour") history.replaceState(null, "", "#sync");
@@ -85,7 +120,14 @@ if (typeof document !== "undefined") {
     }
   });
   new MutationObserver(() => { if (tourState.pending && !state.modal) startTour(); }).observe($("#modal-backdrop"), { attributes: true, attributeFilter: ["class"] });
-  window.addEventListener("resize", positionTour);
-  window.addEventListener("scroll", positionTour, { passive: true });
+  const scheduleTourPosition = () => {
+    if (tourState.index < 0 || tourState.raf) return;
+    tourState.raf = requestAnimationFrame(() => {
+      tourState.raf = 0;
+      positionTour();
+    });
+  };
+  window.addEventListener("resize", scheduleTourPosition);
+  window.addEventListener("scroll", scheduleTourPosition, { passive: true });
   if (location.hash === "#tour") startTour();
 }

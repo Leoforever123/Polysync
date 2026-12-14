@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,11 +23,32 @@ import (
 	"polysync/internal/rootidentity"
 )
 
+type cachedConflict struct {
+	size     int64
+	modTime  int64
+	seenGen  uint64
+	conflict model.Conflict
+}
+
+var storeBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256*1024)
+		return &buf
+	},
+}
+
 type Store struct {
-	dir        string
-	configPath string
-	mu         sync.RWMutex
-	config     model.Config
+	dir               string
+	configPath        string
+	mu                sync.RWMutex
+	config            model.Config
+	lastPersistedSeen map[string]time.Time
+	conflictMu        sync.Mutex
+	conflictGen       uint64
+	conflictCache     map[string]cachedConflict
+	conflictByID      map[string]string
+	baselineMu        sync.Mutex
+	baselineDigests   map[string][sha256.Size]byte
 }
 
 func Open(dir, listenAddr, uiAddr string) (*Store, error) {
@@ -41,7 +63,14 @@ func Open(dir, listenAddr, uiAddr string) (*Store, error) {
 		return nil, fmt.Errorf("create config directory: %w", err)
 	}
 
-	s := &Store{dir: dir, configPath: filepath.Join(dir, "config.json")}
+	s := &Store{
+		dir:               dir,
+		configPath:        filepath.Join(dir, "config.json"),
+		lastPersistedSeen: make(map[string]time.Time),
+		conflictCache:     make(map[string]cachedConflict),
+		conflictByID:      make(map[string]string),
+		baselineDigests:   make(map[string][sha256.Size]byte),
+	}
 	data, err := os.ReadFile(s.configPath)
 	if err == nil {
 		if err := json.Unmarshal(data, &s.config); err != nil {
@@ -260,7 +289,7 @@ func (s *Store) SetDeviceName(name string) error {
 	defer s.mu.Unlock()
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return errors.New("device name cannot be empty")
+		return errors.New("设备名称不能为空")
 	}
 	s.config.DeviceName = name
 	return s.saveLocked()
@@ -294,6 +323,7 @@ func (s *Store) PairedDevice(id string) (model.PairedDevice, bool) {
 func (s *Store) SavePairedDevice(device model.PairedDevice) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.lastPersistedSeen, device.ID)
 	for i := range s.config.PairedDevices {
 		if s.config.PairedDevices[i].ID == device.ID {
 			if device.PairedAt.IsZero() {
@@ -310,6 +340,46 @@ func (s *Store) SavePairedDevice(device model.PairedDevice) error {
 	return s.saveLocked()
 }
 
+// TouchPairedDevice updates in-memory LastSeen/Name/Addresses immediately and
+// persists config.json when metadata changes or persisted LastSeen is stale.
+func (s *Store) TouchPairedDevice(id, name string, updateAddresses func([]string) []string, persistEvery time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.config.PairedDevices {
+		dev := &s.config.PairedDevices[i]
+		if dev.ID != id {
+			continue
+		}
+		changed := false
+		if trimmed := strings.TrimSpace(name); trimmed != "" && dev.Name != trimmed {
+			dev.Name = trimmed
+			changed = true
+		}
+		if updateAddresses != nil {
+			nextAddrs := updateAddresses(dev.Addresses)
+			if !slices.Equal(dev.Addresses, nextAddrs) {
+				dev.Addresses = nextAddrs
+				changed = true
+			}
+		}
+		now := time.Now()
+		prevSeen := dev.LastSeen
+		dev.LastSeen = now
+		lastSaved := s.lastPersistedSeen[id]
+		if changed || prevSeen.IsZero() || now.Sub(prevSeen) >= persistEvery || lastSaved.IsZero() || now.Sub(lastSaved) >= persistEvery {
+			if err := s.saveLocked(); err != nil {
+				return err
+			}
+			if s.lastPersistedSeen == nil {
+				s.lastPersistedSeen = make(map[string]time.Time)
+			}
+			s.lastPersistedSeen[id] = now
+		}
+		return nil
+	}
+	return nil
+}
+
 func (s *Store) RemovePairedDevice(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -318,6 +388,7 @@ func (s *Store) RemovePairedDevice(id string) error {
 			// Retain local workspace access (especially Android export), but never
 			// resume its old relationship merely because the device pairs again.
 			previous := cloneConfig(s.config)
+			delete(s.lastPersistedSeen, id)
 			s.config.PairedDevices = append(s.config.PairedDevices[:i], s.config.PairedDevices[i+1:]...)
 			for j := range s.config.Shares {
 				if s.config.Shares[j].LocalRole != "" {
@@ -392,22 +463,54 @@ func (s *Store) SaveConflict(conflict model.Conflict) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(conflict, "", "  ")
+	data, err := json.Marshal(conflict)
 	if err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(dir, safeName(conflict.ID)+".json"), data, 0o600)
+	path := filepath.Join(dir, safeName(conflict.ID)+".json")
+	if err := atomicWrite(path, data, 0o600); err != nil {
+		return err
+	}
+	if info, statErr := os.Stat(path); statErr == nil {
+		s.conflictMu.Lock()
+		if s.conflictCache == nil {
+			s.conflictCache = make(map[string]cachedConflict)
+		}
+		if s.conflictByID == nil {
+			s.conflictByID = make(map[string]string)
+		}
+		s.conflictCache[path] = cachedConflict{size: info.Size(), modTime: info.ModTime().UnixNano(), seenGen: s.conflictGen, conflict: conflict}
+		s.conflictByID[conflict.ID] = path
+		s.conflictMu.Unlock()
+	}
+	return nil
 }
 
 func (s *Store) Conflicts() ([]model.Conflict, error) {
-	return listConflicts(filepath.Join(s.dir, "conflicts"))
+	return s.loadConflicts(filepath.Join(s.dir, "conflicts"), true)
 }
 
 func (s *Store) ShareConflicts(shareID string) ([]model.Conflict, error) {
-	return listConflicts(filepath.Join(s.dir, "conflicts", safeName(shareID)))
+	return s.loadConflicts(filepath.Join(s.dir, "conflicts", safeName(shareID)), false)
 }
 
-func listConflicts(root string) ([]model.Conflict, error) {
+func (s *Store) loadConflicts(root string, fullScan bool) ([]model.Conflict, error) {
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		if fullScan {
+			s.conflictMu.Lock()
+			clear(s.conflictCache)
+			clear(s.conflictByID)
+			s.conflictMu.Unlock()
+		}
+		return nil, nil
+	}
+	var gen uint64
+	if fullScan {
+		s.conflictMu.Lock()
+		s.conflictGen++
+		gen = s.conflictGen
+		s.conflictMu.Unlock()
+	}
 	var result []model.Conflict
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if errors.Is(walkErr, os.ErrNotExist) {
@@ -419,13 +522,52 @@ func listConflicts(root string) ([]model.Conflict, error) {
 		if entry.IsDir() || filepath.Ext(path) != ".json" {
 			return nil
 		}
+		info, infoErr := entry.Info()
+		if infoErr == nil {
+			s.conflictMu.Lock()
+			cached, ok := s.conflictCache[path]
+			if ok && cached.size == info.Size() && cached.modTime == info.ModTime().UnixNano() {
+				if fullScan {
+					cached.seenGen = gen
+					s.conflictCache[path] = cached
+				}
+				if s.conflictByID == nil {
+					s.conflictByID = make(map[string]string)
+				}
+				s.conflictByID[cached.conflict.ID] = path
+				s.conflictMu.Unlock()
+				result = append(result, cached.conflict)
+				return nil
+			}
+			s.conflictMu.Unlock()
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
 		var conflict model.Conflict
 		if err := json.Unmarshal(data, &conflict); err != nil {
+			s.conflictMu.Lock()
+			if old, existed := s.conflictCache[path]; existed {
+				if s.conflictByID[old.conflict.ID] == path {
+					delete(s.conflictByID, old.conflict.ID)
+				}
+				delete(s.conflictCache, path)
+			}
+			s.conflictMu.Unlock()
 			return err
+		}
+		if infoErr == nil {
+			s.conflictMu.Lock()
+			if s.conflictCache == nil {
+				s.conflictCache = make(map[string]cachedConflict)
+			}
+			if s.conflictByID == nil {
+				s.conflictByID = make(map[string]string)
+			}
+			s.conflictCache[path] = cachedConflict{size: info.Size(), modTime: info.ModTime().UnixNano(), seenGen: gen, conflict: conflict}
+			s.conflictByID[conflict.ID] = path
+			s.conflictMu.Unlock()
 		}
 		result = append(result, conflict)
 		return nil
@@ -433,10 +575,69 @@ func listConflicts(root string) ([]model.Conflict, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if err == nil && fullScan {
+		s.conflictMu.Lock()
+		for path, cached := range s.conflictCache {
+			if cached.seenGen != gen {
+				if s.conflictByID[cached.conflict.ID] == path {
+					delete(s.conflictByID, cached.conflict.ID)
+				}
+				delete(s.conflictCache, path)
+			}
+		}
+		s.conflictMu.Unlock()
+	}
 	return result, err
 }
 
 func (s *Store) Conflict(id string) (model.Conflict, bool, error) {
+	if id != "" {
+		s.conflictMu.Lock()
+		path := s.conflictByID[id]
+		cached, hasCached := s.conflictCache[path]
+		s.conflictMu.Unlock()
+		if path != "" {
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				if hasCached && cached.size == info.Size() && cached.modTime == info.ModTime().UnixNano() && cached.conflict.ID == id {
+					return cached.conflict, true, nil
+				}
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					return model.Conflict{}, false, readErr
+				}
+				var conflict model.Conflict
+				if unmarshalErr := json.Unmarshal(data, &conflict); unmarshalErr != nil {
+					s.conflictMu.Lock()
+					delete(s.conflictCache, path)
+					if s.conflictByID[id] == path {
+						delete(s.conflictByID, id)
+					}
+					s.conflictMu.Unlock()
+					return model.Conflict{}, false, unmarshalErr
+				}
+				s.conflictMu.Lock()
+				if s.conflictCache == nil {
+					s.conflictCache = make(map[string]cachedConflict)
+				}
+				if s.conflictByID == nil {
+					s.conflictByID = make(map[string]string)
+				}
+				s.conflictCache[path] = cachedConflict{size: info.Size(), modTime: info.ModTime().UnixNano(), seenGen: s.conflictGen, conflict: conflict}
+				s.conflictByID[conflict.ID] = path
+				s.conflictMu.Unlock()
+				if conflict.ID == id {
+					return conflict, true, nil
+				}
+			} else if errors.Is(err, os.ErrNotExist) {
+				s.conflictMu.Lock()
+				delete(s.conflictCache, path)
+				if s.conflictByID[id] == path {
+					delete(s.conflictByID, id)
+				}
+				s.conflictMu.Unlock()
+			}
+		}
+	}
 	conflicts, err := s.Conflicts()
 	if err != nil {
 		return model.Conflict{}, false, err
@@ -471,12 +672,15 @@ func (s *Store) PutObject(root *os.Root, entry model.Entry) error {
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
+	bufPtr := storeBufferPool.Get().(*[]byte)
+	defer storeBufferPool.Put(bufPtr)
 	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, hash), input); err != nil {
+	if _, err := io.CopyBuffer(io.MultiWriter(tmp, hash), input, *bufPtr); err != nil {
 		tmp.Close()
 		return err
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != entry.Hash {
+	var sum [sha256.Size]byte
+	if hex.EncodeToString(hash.Sum(sum[:0])) != entry.Hash {
 		tmp.Close()
 		return errors.New("file changed while caching object")
 	}
@@ -502,8 +706,34 @@ func validObjectHash(hash string) bool {
 	if len(hash) != 64 {
 		return false
 	}
-	_, err := hex.DecodeString(hash)
-	return err == nil
+	for i := 0; i < 64; i++ {
+		c := hash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func baselineEntriesDigest(entries []model.Entry) [sha256.Size]byte {
+	h := sha256.New()
+	var num [20]byte
+	binary.LittleEndian.PutUint64(num[:8], uint64(len(entries)))
+	_, _ = h.Write(num[:8])
+	for _, e := range entries {
+		binary.LittleEndian.PutUint64(num[:8], uint64(len(e.Path)))
+		binary.LittleEndian.PutUint64(num[8:16], uint64(len(e.Hash)))
+		_, _ = h.Write(num[:16])
+		_, _ = io.WriteString(h, e.Path)
+		_, _ = io.WriteString(h, e.Hash)
+		binary.LittleEndian.PutUint64(num[:8], uint64(e.Size))
+		binary.LittleEndian.PutUint64(num[8:16], uint64(e.ModTime))
+		binary.LittleEndian.PutUint32(num[16:20], e.Mode)
+		_, _ = h.Write(num[:20])
+	}
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
 }
 
 func (s *Store) LoadBaseline(shareID, peerID string) ([]model.Entry, error) {
@@ -519,20 +749,49 @@ func (s *Store) LoadBaseline(shareID, peerID string) ([]model.Entry, error) {
 	if err := json.Unmarshal(data, &baseline); err != nil {
 		return nil, err
 	}
+	key := shareID + "\x00" + peerID
+	digest := baselineEntriesDigest(baseline.Entries)
+	s.baselineMu.Lock()
+	if s.baselineDigests == nil {
+		s.baselineDigests = make(map[string][sha256.Size]byte)
+	}
+	s.baselineDigests[key] = digest
+	s.baselineMu.Unlock()
 	return baseline.Entries, nil
 }
 
 func (s *Store) SaveBaseline(shareID, peerID string, entries []model.Entry) error {
+	path := s.baselinePath(shareID, peerID)
+	key := shareID + "\x00" + peerID
+	digest := baselineEntriesDigest(entries)
+	s.baselineMu.Lock()
+	prev, hadPrev := s.baselineDigests[key]
+	s.baselineMu.Unlock()
+	if hadPrev && prev == digest {
+		now := time.Now()
+		if err := os.Chtimes(path, now, now); err == nil {
+			return nil
+		}
+	}
 	dir := filepath.Join(s.dir, "state", safeName(shareID))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	baseline := model.Baseline{PeerID: peerID, Entries: entries, SavedAt: time.Now()}
-	data, err := json.MarshalIndent(baseline, "", "  ")
+	data, err := json.Marshal(baseline)
 	if err != nil {
 		return err
 	}
-	return atomicWrite(s.baselinePath(shareID, peerID), data, 0o600)
+	if err := atomicWrite(path, data, 0o600); err != nil {
+		return err
+	}
+	s.baselineMu.Lock()
+	if s.baselineDigests == nil {
+		s.baselineDigests = make(map[string][sha256.Size]byte)
+	}
+	s.baselineDigests[key] = digest
+	s.baselineMu.Unlock()
+	return nil
 }
 
 func (s *Store) baselinePath(shareID, peerID string) string {

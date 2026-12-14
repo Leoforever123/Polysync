@@ -21,16 +21,22 @@ import (
 const maxMergeTextSize = 5 << 20
 
 type ConflictContent struct {
-	Conflict model.Conflict `json:"conflict"`
-	Text     bool           `json:"text"`
-	Base     string         `json:"base,omitempty"`
-	Local    string         `json:"local,omitempty"`
-	Remote   string         `json:"remote,omitempty"`
-	Merged   string         `json:"merged,omitempty"`
+	Conflict  model.Conflict `json:"conflict"`
+	ShareName string         `json:"shareName,omitempty"`
+	Text      bool           `json:"text"`
+	Base      string         `json:"base,omitempty"`
+	Local     string         `json:"local,omitempty"`
+	Remote    string         `json:"remote,omitempty"`
+	Merged    string         `json:"merged,omitempty"`
 }
 
 func (s *Service) cacheObjects(volume *syncVolume, entries []model.Entry) error {
+	seen := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
+		if _, dup := seen[entry.Hash]; dup {
+			continue
+		}
+		seen[entry.Hash] = struct{}{}
 		if err := s.store.PutObject(volume.dir, entry); err != nil {
 			if changed := volume.check(); changed != nil {
 				return changed
@@ -64,9 +70,12 @@ func (s *Service) savePlanConflicts(share model.Share, plan model.Plan, localIsS
 }
 
 func (s *Service) autoResolveConflicts(shareID string, entries []model.Entry) error {
-	conflicts, err := s.store.Conflicts()
+	conflicts, err := s.store.ShareConflicts(shareID)
 	if err != nil {
 		return err
+	}
+	if len(conflicts) == 0 {
+		return nil
 	}
 	paths := make(map[string]bool, len(entries))
 	for _, entry := range entries {
@@ -86,7 +95,7 @@ func (s *Service) autoResolveConflicts(shareID string, entries []model.Entry) er
 }
 
 func (s *Service) resolvedConflictIDs(shareID string) []string {
-	conflicts, _ := s.store.Conflicts()
+	conflicts, _ := s.store.ShareConflicts(shareID)
 	var result []string
 	for _, conflict := range conflicts {
 		if conflict.ShareID == shareID && conflict.Status == "resolved" {
@@ -134,6 +143,9 @@ func (s *Service) ConflictContent(id string) (ConflictContent, error) {
 	remote, remoteOK := s.readTextObject(conflict.RemoteHash)
 	text := (conflict.BaseHash == "" || baseOK) && (!conflict.LocalExists || localOK) && (!conflict.RemoteExists || remoteOK)
 	content := ConflictContent{Conflict: conflict, Text: text}
+	if share, ok := s.store.Share(conflict.ShareID); ok {
+		content.ShareName = share.Name
+	}
 	if text {
 		content.Base, content.Local, content.Remote = base, local, remote
 		content.Merged = defaultMerge(base, local, remote, conflict.LocalDevice, conflict.RemoteDevice)
@@ -221,11 +233,17 @@ func (s *Service) ResolveConflict(ctx context.Context, id, choice, merged string
 		return syncer.DeletePlannedFile(ctx, share.Path, path, historyRoot, expected)
 	}
 	winner := max(conflict.LocalHash, conflict.RemoteHash)
+	fileMode := uint32(0o644)
+	if info, err := volume.dir.Lstat(filepath.FromSlash(conflict.Path)); err == nil && info.Mode().IsRegular() {
+		if perm := uint32(info.Mode().Perm()); perm != 0 {
+			fileMode = perm
+		}
+	}
 	write := func(input io.Reader, size int64, hash string) error {
 		if conflict.GroupEvent == "" {
-			return syncer.WriteResolvedStream(ctx, share.Path, conflict.Path, historyRoot, input, size, hash, 0644)
+			return syncer.WriteResolvedStream(ctx, share.Path, conflict.Path, historyRoot, input, size, hash, os.FileMode(fileMode))
 		}
-		entry := model.Entry{Path: conflict.Path, Size: size, Hash: hash, Mode: 0644, ModTime: time.Now().UnixNano()}
+		entry := model.Entry{Path: conflict.Path, Size: size, Hash: hash, Mode: fileMode, ModTime: time.Now().UnixNano()}
 		return syncer.InstallPlannedContent(ctx, share.Path, historyRoot, entry, winner, func(dst io.Writer, n int64) error { _, e := io.CopyN(dst, input, n); return e })
 	}
 	switch choice {
@@ -319,7 +337,151 @@ func defaultMerge(base, local, remote, localName, remoteName string) string {
 	if remote == base {
 		return local
 	}
-	return "<<<<<<< " + localName + "\n" + local + ensureNewline(local) + "=======\n" + remote + ensureNewline(remote) + ">>>>>>> " + remoteName + "\n"
+	if base == "" {
+		return mergeWithoutBase(local, remote, localName, remoteName)
+	}
+	baseLines := splitKeepLines(base)
+	localLines := splitKeepLines(local)
+	remoteLines := splitKeepLines(remote)
+	localMap, localOK := lcsAnchors(baseLines, localLines)
+	if !localOK {
+		return mergeWithoutBase(local, remote, localName, remoteName)
+	}
+	remoteMap, remoteOK := lcsAnchors(baseLines, remoteLines)
+	if !remoteOK {
+		return mergeWithoutBase(local, remote, localName, remoteName)
+	}
+	var out strings.Builder
+	bPos, lPos, rPos := 0, 0, 0
+	for bPos <= len(baseLines) {
+		nextB := bPos
+		for nextB < len(baseLines) && (localMap[nextB] < 0 || remoteMap[nextB] < 0) {
+			nextB++
+		}
+		lEnd, rEnd := len(localLines), len(remoteLines)
+		if nextB < len(baseLines) {
+			lEnd, rEnd = localMap[nextB], remoteMap[nextB]
+		}
+		bChunk := baseLines[bPos:nextB]
+		lChunk := localLines[lPos:lEnd]
+		rChunk := remoteLines[rPos:rEnd]
+		switch {
+		case slices.Equal(lChunk, rChunk):
+			writeLines(&out, lChunk)
+		case slices.Equal(lChunk, bChunk):
+			writeLines(&out, rChunk)
+		case slices.Equal(rChunk, bChunk):
+			writeLines(&out, lChunk)
+		default:
+			writeConflictBlock(&out, strings.Join(lChunk, ""), strings.Join(rChunk, ""), localName, remoteName)
+		}
+		if nextB >= len(baseLines) {
+			break
+		}
+		out.WriteString(baseLines[nextB])
+		bPos = nextB + 1
+		lPos = lEnd + 1
+		rPos = rEnd + 1
+	}
+	return out.String()
+}
+
+func mergeWithoutBase(local, remote, localName, remoteName string) string {
+	lLines := splitKeepLines(local)
+	rLines := splitKeepLines(remote)
+	prefix := 0
+	for prefix < len(lLines) && prefix < len(rLines) && lLines[prefix] == rLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(lLines)-prefix && suffix < len(rLines)-prefix && lLines[len(lLines)-1-suffix] == rLines[len(rLines)-1-suffix] {
+		suffix++
+	}
+	var out strings.Builder
+	writeLines(&out, lLines[:prefix])
+	writeConflictBlock(&out, strings.Join(lLines[prefix:len(lLines)-suffix], ""), strings.Join(rLines[prefix:len(rLines)-suffix], ""), localName, remoteName)
+	writeLines(&out, lLines[len(lLines)-suffix:])
+	return out.String()
+}
+
+func splitKeepLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	return strings.SplitAfter(text, "\n")
+}
+
+func writeLines(out *strings.Builder, lines []string) {
+	for _, line := range lines {
+		out.WriteString(line)
+	}
+}
+
+func writeConflictBlock(out *strings.Builder, local, remote, localName, remoteName string) {
+	out.WriteString("<<<<<<< " + localName + "\n")
+	out.WriteString(local)
+	out.WriteString(ensureNewline(local))
+	out.WriteString("=======\n")
+	out.WriteString(remote)
+	out.WriteString(ensureNewline(remote))
+	out.WriteString(">>>>>>> " + remoteName + "\n")
+}
+
+// lcsAnchors maps each index in base to its matched index in target, or -1.
+// Common prefix and suffix lines are anchored in O(N) before running bounded DP on the changed interior.
+func lcsAnchors(base, target []string) ([]int, bool) {
+	const maxLCSCells = 4_000_000
+	n, m := len(base), len(target)
+	anchors := make([]int, n)
+	for i := range anchors {
+		anchors[i] = -1
+	}
+	prefix := 0
+	for prefix < n && prefix < m && base[prefix] == target[prefix] {
+		anchors[prefix] = prefix
+		prefix++
+	}
+	suffix := 0
+	for suffix < n-prefix && suffix < m-prefix && base[n-1-suffix] == target[m-1-suffix] {
+		anchors[n-1-suffix] = m - 1 - suffix
+		suffix++
+	}
+	bMid := base[prefix : n-suffix]
+	tMid := target[prefix : m-suffix]
+	bn, tm := len(bMid), len(tMid)
+	if bn == 0 || tm == 0 {
+		return anchors, true
+	}
+	if int64(bn)*int64(tm) > maxLCSCells {
+		return nil, false
+	}
+	dp := make([]int32, (bn+1)*(tm+1))
+	stride := tm + 1
+	for i := bn - 1; i >= 0; i-- {
+		row := i * stride
+		nextRow := (i + 1) * stride
+		for j := tm - 1; j >= 0; j-- {
+			if bMid[i] == tMid[j] {
+				dp[row+j] = dp[nextRow+j+1] + 1
+			} else if dp[nextRow+j] >= dp[row+j+1] {
+				dp[row+j] = dp[nextRow+j]
+			} else {
+				dp[row+j] = dp[row+j+1]
+			}
+		}
+	}
+	for i, j := 0, 0; i < bn && j < tm; {
+		if bMid[i] == tMid[j] {
+			anchors[prefix+i] = prefix + j
+			i++
+			j++
+		} else if dp[(i+1)*stride+j] >= dp[i*stride+j+1] {
+			i++
+		} else {
+			j++
+		}
+	}
+	return anchors, true
 }
 
 func ensureNewline(value string) string {

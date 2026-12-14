@@ -162,10 +162,10 @@ func allowed(method, path string) bool {
 	if len(p) == 3 && p[0] == "api" && p[1] == "paired-devices" && safeName(p[2]) {
 		return method == "DELETE"
 	}
-	if len(p) == 4 && p[0] == "api" && p[1] == "pair" && p[2] == "requests" {
+	if len(p) == 4 && p[0] == "api" && p[1] == "pair" && p[2] == "requests" && safeName(p[3]) {
 		return method == "DELETE"
 	}
-	if len(p) == 5 && p[0] == "api" && p[1] == "pair" && p[2] == "requests" && p[4] == "approve" {
+	if len(p) == 5 && p[0] == "api" && p[1] == "pair" && p[2] == "requests" && safeName(p[3]) && p[4] == "approve" {
 		return method == "POST"
 	}
 	if len(p) >= 4 && p[1] == "shares" && safeName(p[2]) {

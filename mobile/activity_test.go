@@ -29,3 +29,17 @@ func TestActivityBridgeDoesNotDependOnFullStatus(t *testing.T) {
 		t.Fatal("stopped engine active")
 	}
 }
+
+func TestMobileRejectsUnsafePairRequestPaths(t *testing.T) {
+	e := testEngine(t)
+	defer e.Stop()
+	for _, bad := range []string{
+		"/api/pair/requests/../paired-devices/approve",
+		"/api/pair/requests/bad%2Fid",
+		"/api/pair/requests/.",
+	} {
+		if _, err := e.Request("DELETE", bad, ""); err == nil {
+			t.Fatalf("expected unsafe mobile request path %q to be rejected", bad)
+		}
+	}
+}

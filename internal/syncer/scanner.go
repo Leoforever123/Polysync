@@ -12,12 +12,20 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"polysync/internal/model"
 	"polysync/internal/rootidentity"
 )
 
 const maxFileSize = int64(16 << 30)
+
+var ioBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256*1024)
+		return &buf
+	},
+}
 
 func Scan(ctx context.Context, root string) ([]model.Entry, error) {
 	handle, err := os.OpenRoot(root)
@@ -48,7 +56,7 @@ func ScanRoot(ctx context.Context, root *os.Root) ([]model.Entry, error) {
 	if err := checkPath(); err != nil {
 		return nil, err
 	}
-	entries := make([]model.Entry, 0)
+	entries := make([]model.Entry, 0, 64)
 	tree := root.FS()
 	err = fs.WalkDir(tree, ".", func(path string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -166,12 +174,15 @@ func hashFile(ctx context.Context, path string) (string, error) {
 }
 
 func hashReader(ctx context.Context, input io.Reader) (string, int64, error) {
+	bufPtr := ioBufferPool.Get().(*[]byte)
+	defer ioBufferPool.Put(bufPtr)
 	hash := sha256.New()
-	size, err := io.CopyBuffer(hash, &contextReader{ctx: ctx, reader: input}, make([]byte, 256*1024))
+	size, err := io.CopyBuffer(hash, &contextReader{ctx: ctx, reader: input}, *bufPtr)
 	if err != nil {
 		return "", 0, err
 	}
-	return hex.EncodeToString(hash.Sum(nil)), size, nil
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(hash.Sum(sum[:0])), size, nil
 }
 
 func ValidateRelativePath(path string) error {

@@ -21,6 +21,13 @@ import (
 const transferMaxBytes int64 = 16 << 30
 const transferMaxFiles = 128
 
+var transferBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256*1024)
+		return &buf
+	},
+}
+
 type TransferFile struct {
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
@@ -115,7 +122,7 @@ func (m *transferManager) load() error {
 	return nil
 }
 func writeTransferJSON(path string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
@@ -291,23 +298,73 @@ func (m *transferManager) Task(id string) (TransferTask, error) {
 }
 func (m *transferManager) List() []TransferTask {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	result := make([]TransferTask, 0, len(m.tasks))
 	for _, t := range m.tasks {
-		copy := cloneTransfer(*t)
-		for i, f := range copy.Files {
+		result = append(result, cloneTransfer(*t))
+	}
+	m.mu.Unlock()
+	for idx := range result {
+		needsProbe := false
+		for _, f := range result[idx].Files {
 			if f.State == "complete" || f.State == "ready" {
-				if file, err := transferFileOpen(copy, i); err != nil {
-					copy.Files[i].State = "missing"
-				} else {
-					file.Close()
+				needsProbe = true
+				break
+			}
+		}
+		if !needsProbe {
+			continue
+		}
+		root, err := os.OpenRoot(result[idx].StorageDir)
+		if err != nil {
+			for i, f := range result[idx].Files {
+				if f.State == "complete" || f.State == "ready" {
+					result[idx].Files[i].State = "missing"
+				}
+			}
+			continue
+		}
+		for i, f := range result[idx].Files {
+			if f.State == "complete" || f.State == "ready" {
+				if info, statErr := root.Stat(f.Blob); statErr != nil || !info.Mode().IsRegular() {
+					result[idx].Files[i].State = "missing"
 				}
 			}
 		}
-		result = append(result, copy)
+		_ = root.Close()
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Created.After(result[j].Created) })
+	sort.Slice(result, func(i, j int) bool {
+		if !result[i].Created.Equal(result[j].Created) {
+			return result[i].Created.After(result[j].Created)
+		}
+		return result[i].ID < result[j].ID
+	})
 	return result
+}
+
+func (m *transferManager) storageDirs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	dirs := make([]string, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		if t.StorageDir != "" {
+			dirs = append(dirs, t.StorageDir)
+		}
+	}
+	return dirs
+}
+
+func (m *transferManager) cancelAllActive() {
+	m.mu.Lock()
+	var ids []string
+	for id, task := range m.tasks {
+		if transferActive(task.State) {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		_ = m.Cancel(id)
+	}
 }
 func transferFileOpen(t TransferTask, index int) (*os.File, error) {
 	if index < 0 || index >= len(t.Files) {
@@ -341,11 +398,14 @@ func (m *transferManager) update(id, state, message string) error {
 	t.Updated = time.Now()
 	return m.persistLocked(t)
 }
-func (m *transferManager) progress(id string, n int) {
+func (m *transferManager) progress(id string, n int64) {
+	if n <= 0 {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if t := m.tasks[id]; t != nil {
-		t.Done += int64(n)
+		t.Done += n
 	}
 }
 func (m *transferManager) fileDone(id string, index int, hash, state string) error {
@@ -506,8 +566,10 @@ func (m *transferManager) saveCopyContext(ctx context.Context, id string, index 
 	}
 	temp := dest.Name()
 	defer os.Remove(temp)
+	bufPtr := transferBufferPool.Get().(*[]byte)
+	defer transferBufferPool.Put(bufPtr)
 	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dest, hash), transferCopyReader{ctx, source})
+	n, err := io.CopyBuffer(io.MultiWriter(dest, hash), transferCopyReader{ctx, source}, *bufPtr)
 	if err == nil {
 		err = dest.Sync()
 	}

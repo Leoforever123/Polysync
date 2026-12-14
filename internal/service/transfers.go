@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"os"
+	"path/filepath"
 	"time"
 
 	"polysync/internal/model"
@@ -79,20 +80,36 @@ func (s *Service) CreateTransfer(peerID string, files []TransferFile) (TransferT
 	return task, err
 }
 
+const transferProgressFlushBytes = 256 << 10
+
 type transferWriter struct {
 	ctx     context.Context
 	writer  io.Writer
 	manager *transferManager
 	id      string
+	pending int64
 }
 
-func (w transferWriter) Write(p []byte) (int, error) {
+func (w *transferWriter) Write(p []byte) (int, error) {
 	if err := w.ctx.Err(); err != nil {
 		return 0, err
 	}
 	n, err := w.writer.Write(p)
-	w.manager.progress(w.id, n)
+	if n > 0 {
+		w.pending += int64(n)
+		if w.pending >= transferProgressFlushBytes {
+			w.manager.progress(w.id, w.pending)
+			w.pending = 0
+		}
+	}
 	return n, err
+}
+
+func (w *transferWriter) flush() {
+	if w.pending > 0 {
+		w.manager.progress(w.id, w.pending)
+		w.pending = 0
+	}
 }
 
 type transferReader struct {
@@ -100,15 +117,29 @@ type transferReader struct {
 	reader  io.Reader
 	manager *transferManager
 	id      string
+	pending int64
 }
 
-func (r transferReader) Read(p []byte) (int, error) {
+func (r *transferReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
 	n, err := r.reader.Read(p)
-	r.manager.progress(r.id, n)
+	if n > 0 {
+		r.pending += int64(n)
+		if r.pending >= transferProgressFlushBytes {
+			r.manager.progress(r.id, r.pending)
+			r.pending = 0
+		}
+	}
 	return n, err
+}
+
+func (r *transferReader) flush() {
+	if r.pending > 0 {
+		r.manager.progress(r.id, r.pending)
+		r.pending = 0
+	}
 }
 
 // Upload stages browser-selected files using bounded memory, then dispatches
@@ -163,8 +194,12 @@ func (s *Service) UploadTransfer(ctx context.Context, id string, reader *multipa
 		if e != nil {
 			return e
 		}
+		bufPtr := transferBufferPool.Get().(*[]byte)
 		hash := sha256.New()
-		n, e := io.Copy(transferWriter{ctx, io.MultiWriter(f, hash), s.transfers, id}, io.LimitReader(part, file.Size+1))
+		pw := &transferWriter{ctx: ctx, writer: io.MultiWriter(f, hash), manager: s.transfers, id: id}
+		n, e := io.CopyBuffer(pw, io.LimitReader(part, file.Size+1), *bufPtr)
+		pw.flush()
+		transferBufferPool.Put(bufPtr)
 		if e == nil {
 			e = f.Sync()
 		}
@@ -249,7 +284,7 @@ func (s *Service) sendTransfer(ctx context.Context, id string) error {
 	if !ok {
 		return errors.New("目标设备不再处于配对状态")
 	}
-	connection, err := s.dialTLS(ctx, s.bestDeviceAddress(peer), &peer)
+	connection, usedAddress, err := s.dialPaired(ctx, peer)
 	if err != nil {
 		return fmt.Errorf("连接目标设备失败: %w", err)
 	}
@@ -257,6 +292,7 @@ func (s *Service) sendTransfer(ctx context.Context, id string) error {
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
 	_ = connection.SetDeadline(time.Now().Add(2 * time.Hour))
+	s.touchPairedDevice(peer.ID, "", usedAddress)
 	framer := protocol.NewFramer(connection)
 	config := s.store.Config()
 	if err := framer.WriteJSON(protocol.Hello{Type: "hello", Protocol: model.ProtocolVersion, Operation: "transfer", DeviceID: config.DeviceID, DeviceName: config.DeviceName, ListenPort: s.listenPort}); err != nil {
@@ -292,7 +328,9 @@ func (s *Service) sendTransfer(ctx context.Context, id string) error {
 			return err
 		}
 		hash := sha256.New()
-		err = framer.CopyFrom(transferReader{ctx, io.TeeReader(f, hash), s.transfers, id}, file.Size)
+		pr := &transferReader{ctx: ctx, reader: io.TeeReader(f, hash), manager: s.transfers, id: id}
+		err = framer.CopyFrom(pr, file.Size)
+		pr.flush()
 		f.Close()
 		if err != nil {
 			return err
@@ -334,6 +372,7 @@ func (s *Service) handleTransfer(ctx context.Context, connection *tls.Conn, fram
 		_ = framer.WriteJSON(protocol.Result{Type: "transfer_ready", Message: err.Error()})
 		return
 	}
+	s.touchPairedDevice(peer.ID, hello.DeviceName, remoteAddress(connection.RemoteAddr(), hello.ListenPort))
 	if !s.transfers.Settings().AutoReceive {
 		_ = framer.WriteJSON(protocol.Result{Type: "transfer_ready", Message: "对方已关闭随传接收"})
 		return
@@ -398,7 +437,9 @@ func (s *Service) receiveTransfer(ctx context.Context, task TransferTask, framer
 			return e
 		}
 		hash := sha256.New()
-		e = framer.CopyTo(transferWriter{ctx, io.MultiWriter(f, hash), s.transfers, task.ID}, file.Size)
+		pw := &transferWriter{ctx: ctx, writer: io.MultiWriter(f, hash), manager: s.transfers, id: task.ID}
+		e = framer.CopyTo(pw, file.Size)
+		pw.flush()
 		if e == nil {
 			e = f.Sync()
 		}
@@ -433,55 +474,87 @@ func (s *Service) RetryTransfer(id string) (TransferTask, error) {
 	if old.Direction != "send" || transferActive(old.State) {
 		return TransferTask{}, errors.New("只能重新发送已结束的发送任务")
 	}
-	for i := range old.Files {
-		f, e := transferFileOpen(old, i)
-		if e != nil {
+	oldRoot, err := os.OpenRoot(old.StorageDir)
+	if err != nil {
+		return TransferTask{}, errors.New("发送缓存已不存在，请重新选择文件")
+	}
+	defer oldRoot.Close()
+	bufPtr := transferBufferPool.Get().(*[]byte)
+	defer transferBufferPool.Put(bufPtr)
+	for _, file := range old.Files {
+		linfo, lerr := oldRoot.Lstat(file.Blob)
+		if lerr != nil || !linfo.Mode().IsRegular() {
 			return TransferTask{}, errors.New("发送缓存已不存在，请重新选择文件")
 		}
-		f.Close()
+		src, oerr := oldRoot.Open(file.Blob)
+		if oerr != nil {
+			return TransferTask{}, errors.New("发送缓存已不存在，请重新选择文件")
+		}
+		finfo, serr := src.Stat()
+		if serr != nil || !os.SameFile(linfo, finfo) {
+			src.Close()
+			return TransferTask{}, errors.New("发送缓存发生变化，请重新选择文件")
+		}
+		hash := sha256.New()
+		n, cerr := io.CopyBuffer(hash, transferCopyReader{s.ctx, src}, *bufPtr)
+		src.Close()
+		if cerr != nil {
+			return TransferTask{}, cerr
+		}
+		var sum [sha256.Size]byte
+		if n != file.Size || hex.EncodeToString(hash.Sum(sum[:0])) != file.Hash {
+			return TransferTask{}, errors.New("发送缓存发生变化，请重新选择文件")
+		}
 	}
 	fresh, err := s.CreateTransfer(old.PeerID, append([]TransferFile(nil), old.Files...))
 	if err != nil {
 		return TransferTask{}, err
 	}
-	pr, pw := io.Pipe()
-	writer := multipart.NewWriter(pw)
-	boundary := writer.Boundary()
-	copied := make(chan struct{})
-	go func() {
-		defer close(copied)
-		var copyErr error
+	stageErr := func() error {
+		freshRoot, rerr := os.OpenRoot(fresh.StorageDir)
+		if rerr != nil {
+			return rerr
+		}
+		defer freshRoot.Close()
 		for i, file := range old.Files {
-			src, e := transferFileOpen(old, i)
-			if e != nil {
-				copyErr = e
-				break
-			}
-			part, e := writer.CreateFormFile("file", file.Name)
-			if e != nil {
+			srcPath := filepath.Join(old.StorageDir, file.Blob)
+			dstBlob := fresh.Files[i].Blob
+			dstPath := filepath.Join(fresh.StorageDir, dstBlob)
+			if linkErr := os.Link(srcPath, dstPath); linkErr != nil {
+				src, oerr := oldRoot.Open(file.Blob)
+				if oerr != nil {
+					return oerr
+				}
+				dst, cerr := freshRoot.OpenFile(dstBlob+".part", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+				if cerr != nil {
+					src.Close()
+					return cerr
+				}
+				_, copyErr := io.CopyBuffer(dst, transferCopyReader{s.ctx, src}, *bufPtr)
 				src.Close()
-				copyErr = e
-				break
+				if copyErr == nil {
+					copyErr = dst.Sync()
+				}
+				closeErr := dst.Close()
+				if copyErr != nil {
+					return copyErr
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				if renErr := freshRoot.Rename(dstBlob+".part", dstBlob); renErr != nil {
+					return renErr
+				}
 			}
-			hash := sha256.New()
-			n, e := io.Copy(io.MultiWriter(part, hash), src)
-			src.Close()
-			if e != nil {
-				copyErr = e
-				break
-			}
-			if n != file.Size || hex.EncodeToString(hash.Sum(nil)) != file.Hash {
-				copyErr = errors.New("发送缓存发生变化，请重新选择文件")
-				break
+			if ferr := s.transfers.fileDone(fresh.ID, i, file.Hash, "ready"); ferr != nil {
+				return ferr
 			}
 		}
-		if copyErr == nil {
-			copyErr = writer.Close()
-		}
-		_ = pw.CloseWithError(copyErr)
+		return s.startSendTransfer(fresh.ID, s.ctx)
 	}()
-	err = s.UploadTransfer(s.ctx, fresh.ID, multipart.NewReader(pr, boundary), pr)
-	pr.Close()
-	<-copied
-	return fresh, err
+	if stageErr != nil {
+		s.transfers.finish(fresh.ID, stageErr)
+		return fresh, stageErr
+	}
+	return fresh, nil
 }

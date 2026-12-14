@@ -151,3 +151,26 @@ func remoteAddress(remote net.Addr, port int) string {
 	}
 	return net.JoinHostPort(address.IP.String(), strconv.Itoa(port))
 }
+
+func (s *Service) bindControlConn(ctx context.Context, conn net.Conn, timeout time.Duration) func() {
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stopReq := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopSvc := context.AfterFunc(s.ctx, func() { _ = conn.Close() })
+	return func() {
+		stopReq()
+		stopSvc()
+	}
+}
+
+func safeProtocolID(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}

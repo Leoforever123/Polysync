@@ -138,13 +138,10 @@ async function checkGroup() {
     const bConflict = b.page.locator(".conflict-row").filter({hasText: "example.txt"});
     await bConflict.waitFor();
     await aConflict.locator(".resolve-conflict").click();
-    await Promise.all([
-      a.page.waitForEvent("dialog").then(async dialog => {
-        assert.match(dialog.message(), /替换冲突文件/);
-        await dialog.accept();
-      }),
-      a.page.locator('.resolve-choice[data-choice="local"]').click(),
-    ]);
+    await a.page.locator('.resolve-choice[data-choice="local"]').click();
+    await a.page.locator("#conflict-confirm").waitFor({state: "visible"});
+    assert.match(await a.page.locator("#conflict-confirm").innerText(), /替换冲突文件/);
+    await a.page.locator("#conflict-confirm [data-inline-confirm-ok]").click();
     await aConflict.waitFor({state: "detached"});
     await b.page.locator(".sync-button").click();
     await bConflict.waitFor({state: "detached"});

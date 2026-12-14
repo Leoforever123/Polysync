@@ -35,15 +35,27 @@ type outboundPair struct {
 }
 
 func (s *Service) NearbyDevices() []model.NearbyDevice {
-	paired := make(map[string]bool)
-	for _, device := range s.store.Config().PairedDevices {
-		paired[device.ID] = true
-	}
 	if s.discovery == nil {
 		return nil
 	}
+	return s.nearbyDevices(s.store.Config().PairedDevices)
+}
+
+func (s *Service) nearbyDevices(pairedDevices []model.PairedDevice) []model.NearbyDevice {
+	if s.discovery == nil {
+		return nil
+	}
+	paired := make(map[string]bool, len(pairedDevices))
+	for _, device := range pairedDevices {
+		paired[device.ID] = true
+	}
 	devices := s.discovery.Nearby(paired)
-	sort.Slice(devices, func(i, j int) bool { return devices[i].Name < devices[j].Name })
+	sort.Slice(devices, func(i, j int) bool {
+		if devices[i].Name != devices[j].Name {
+			return devices[i].Name < devices[j].Name
+		}
+		return devices[i].ID < devices[j].ID
+	})
 	return devices
 }
 
@@ -62,6 +74,12 @@ func (s *Service) PairingRequests() []model.PairingRequest {
 			result[len(result)-1].Code = ""
 		}
 	}
+	sort.Slice(result, func(i, j int) bool {
+		if !result[i].ExpiresAt.Equal(result[j].ExpiresAt) {
+			return result[i].ExpiresAt.Before(result[j].ExpiresAt)
+		}
+		return result[i].ID < result[j].ID
+	})
 	return result
 }
 
@@ -117,6 +135,8 @@ func (s *Service) identifyDevice(ctx context.Context, address string) (model.Nea
 		return model.NearbyDevice{}, fmt.Errorf("连接设备失败: %w", err)
 	}
 	defer connection.Close()
+	stopConn := s.bindControlConn(ctx, connection, 15*time.Second)
+	defer stopConn()
 	peerKey, err := peerIdentity(connection)
 	if err != nil {
 		return model.NearbyDevice{}, err
@@ -130,7 +150,7 @@ func (s *Service) identifyDevice(ctx context.Context, address string) (model.Nea
 	if err := framer.ReadJSON(&result); err != nil {
 		return model.NearbyDevice{}, err
 	}
-	if !result.OK || result.PublicKey != peerKey || result.DeviceID == "" {
+	if !result.OK || result.PublicKey != peerKey || !safeProtocolID(result.DeviceID) {
 		return model.NearbyDevice{}, errors.New("对端没有返回有效的 PolySync 设备身份")
 	}
 	return model.NearbyDevice{ID: result.DeviceID, Name: result.DeviceName, PublicKey: result.PublicKey, Addresses: []string{address}, Online: true, LastSeen: time.Now()}, nil
@@ -150,6 +170,8 @@ func (s *Service) startPairingDevice(ctx context.Context, nearby model.NearbyDev
 		return "", fmt.Errorf("连接配对设备失败: %w", err)
 	}
 	defer connection.Close()
+	stopConn := s.bindControlConn(ctx, connection, 15*time.Second)
+	defer stopConn()
 	peerKey, err := peerIdentity(connection)
 	if err != nil {
 		return "", err
@@ -176,7 +198,13 @@ func (s *Service) startPairingDevice(ctx context.Context, nearby model.NearbyDev
 		return "", errors.New("对端返回了无效的配对挑战")
 	}
 	sessionID := randomToken(16)
+	now := time.Now()
 	s.mu.Lock()
+	for id, item := range s.outboundPairs {
+		if now.After(item.ExpiresAt) {
+			delete(s.outboundPairs, id)
+		}
+	}
 	s.outboundPairs[sessionID] = outboundPair{
 		SessionID: sessionID, RequestID: requestID, Address: address, DeviceID: nearby.ID, DeviceName: challenge.DeviceName,
 		PublicKey: peerKey, ClientNonce: clientNonce, ServerNonce: challenge.ServerNonce, ExpiresAt: time.Unix(challenge.ExpiresAt, 0),
@@ -184,6 +212,16 @@ func (s *Service) startPairingDevice(ctx context.Context, nearby model.NearbyDev
 	s.mu.Unlock()
 	s.log("info", "", "已向 “"+challenge.DeviceName+"” 发起配对请求")
 	return sessionID, nil
+}
+
+func (s *Service) outboundPairMeta(sessionID string) (string, time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	session, exists := s.outboundPairs[sessionID]
+	if !exists {
+		return "", time.Time{}, false
+	}
+	return session.DeviceName, session.ExpiresAt, true
 }
 
 func (s *Service) ConfirmPairing(ctx context.Context, sessionID, code string) error {
@@ -204,6 +242,8 @@ func (s *Service) ConfirmPairing(ctx context.Context, sessionID, code string) er
 		return err
 	}
 	defer connection.Close()
+	stopConn := s.bindControlConn(ctx, connection, 15*time.Second)
+	defer stopConn()
 	peerKey, err := peerIdentity(connection)
 	if err != nil || peerKey != session.PublicKey {
 		return errors.New("配对设备身份发生变化")
@@ -248,7 +288,7 @@ func (s *Service) handlePairRequest(connection *tls.Conn, framer *protocol.Frame
 		return
 	}
 	peerKey, err := peerIdentity(connection)
-	if err != nil || request.Type != "pair_request" || request.DeviceID != hello.DeviceID || request.PublicKey != peerKey || request.RequestID == "" || len(request.RequestID) > 128 || request.DeviceID == "" || len(request.DeviceID) > 128 || len(request.DeviceName) > 255 || len(request.ClientNonce) > 128 {
+	if err != nil || request.Type != "pair_request" || request.DeviceID != hello.DeviceID || request.PublicKey != peerKey || !safeProtocolID(request.RequestID) || !safeProtocolID(request.DeviceID) || len(request.DeviceName) > 255 || request.ClientNonce == "" || len(request.ClientNonce) > 128 {
 		_ = writeError(framer, "pairing", "无效的配对请求")
 		return
 	}

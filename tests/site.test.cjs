@@ -82,3 +82,13 @@ test('the independently signed Android preview is selected only when actually pu
     if (published) assert.match(app.querySelector('small').textContent, /并装/);
   }
 });
+
+test('showcase landing page preserves strict single-locator invariants and interactive LAN stage', () => {
+  const html = fs.readFileSync(require('node:path').join(__dirname, '../site/index.html'), 'utf8');
+  assert.equal((html.match(/data-version/g) || []).length, 1);
+  assert.equal((html.match(/<details\b/g) || []).length, 1);
+  assert.equal((html.match(/<summary\b/g) || []).length, 1);
+  assert.match(html, /id="lan-stage"/);
+  assert.equal((html.match(/class="stage-tab"/g) || []).length, 3);
+  assert.doesNotMatch(html, />⌁<|>●</);
+});

@@ -240,3 +240,242 @@ test("text comparison distinguishes an unknown ancestor from an empty ancestor",
     assert.ok(markup.includes('id="merge-local"') && markup.includes('id="merge-remote"'));
   }
 });
+
+test("share invitations include reject action and edit form errors target form-level slot", async () => {
+  const a = app();
+  a.run(`state.data = {
+    device: { id: "local", name: "本机", platform: "linux", addresses: ["192.168.1.10:45123", "172.17.0.1:45123"] },
+    pairedDevices: [{ id: "peer", name: "设备B", online: false }],
+    nearbyDevices: [],
+    pairingRequests: [{ id: "req1", deviceName: "设备C", code: "123456", expiresAt: new Date(Date.now() + 45000).toISOString() }],
+    shareInvitations: [{ id: "inv1", shareId: "s1", name: "项目文档", deviceName: "设备B" }],
+    shares: [{
+      id: "s1", name: "项目文档", path: "/tmp/docs", state: "active", localRole: "collaborator", autoSync: true, intervalSeconds: 30,
+      members: [{ deviceId: "peer", role: "collaborator", state: "active", address: "127.0.0.1:45123" }], status: { state: "synced" }
+    }],
+    conflicts: [{ id: "c1", shareId: "s1", shareName: "项目文档", path: "notes.txt", kind: "modify-modify", localDevice: "本机", remoteDevice: "设备B", status: "pending" }],
+    activities: []
+  }`);
+  a.run("renderAttention()");
+  const attention = a.node("#attention-list").innerHTML;
+  assert.match(attention, /reject-invite" data-id="inv1"/);
+  assert.match(attention, /pair-countdown/);
+  assert.match(attention, /剩余 \d+ 秒/);
+
+  a.run("renderConflicts()");
+  assert.match(a.node("#conflict-list").innerHTML, /项目文档 \/ notes\.txt/);
+
+  a.run('openEdit("s1")');
+  const editHtml = a.node("#modal-content").innerHTML;
+  assert.match(editHtml, /class="readonly-path"/);
+  assert.match(editHtml, /member-address-input/);
+  assert.match(editHtml, /data-form-error/);
+  assert.doesNotMatch(editHtml, /browse-button/);
+
+  const memberErr = { textContent: "" };
+  const formErr = { textContent: "" };
+  const fakeForm = {
+    querySelector(sel) {
+      if (sel === "[data-form-error]") return formErr;
+      if (sel === ".form-error") return memberErr;
+      return null;
+    }
+  };
+  a.context.fakeForm = fakeForm;
+  a.run('showFormError(fakeForm, "更换同步目录请新建文件夹邀请")');
+  assert.equal(formErr.textContent, "更换同步目录请新建文件夹邀请");
+  assert.equal(memberErr.textContent, "");
+});
+
+test("follower pending writeback label, conflict markers, and transfer retry eligibility", () => {
+  const a = app();
+  a.run('state.data = { device: { id: "local" }, pairedDevices: [{ id: "up", name: "上游", online: false }], shares: [] }');
+  const card = a.run('shareCard({ id: "g1", name: "资料", path: "/tmp/g1", state: "active", localRole: "follower", members: [{ deviceId: "up", role: "collaborator", state: "active", allowWriteBack: false, writeBackPending: true }], status: { state: "synced" } })');
+  assert.match(card, /仅接收更新（待确认回传）/);
+  assert.match(card, /review-writeback/);
+  assert.match(card, /open-share/);
+
+  assert.equal(a.run('hasConflictMarkers("clean merged text\\n")'), false);
+  assert.equal(a.run('hasConflictMarkers("<<<<<<< A\\nfoo\\n=======\\nbar\\n>>>>>>> B\\n")'), true);
+
+  assert.equal(transfer.canRetryTransfer({ direction: "send", state: "cancelled", files: [{ name: "a.txt", state: "pending" }] }), false);
+  assert.equal(transfer.canRetryTransfer({ direction: "send", state: "failed", files: [{ name: "a.txt", state: "ready" }] }), true);
+  assert.equal(transfer.canRetryTransfer({ direction: "send", state: "complete", files: [{ name: "a.txt", state: "complete" }] }), true);
+  assert.equal(transfer.canRetryTransfer({ direction: "receive", state: "complete", files: [{ name: "a.txt", state: "complete" }] }), false);
+
+  a.run('const module = {exports:{}};');
+  a.run(fs.readFileSync(path.join(__dirname, "../internal/webui/static/transfer.js"), "utf8").split('if (typeof document !== "undefined")')[0]);
+  a.run('renderTransferDevices()');
+  const peerSelectHtml = a.node("#transfer-peer").innerHTML;
+  assert.match(peerSelectHtml, /上游 · 可能离线/);
+  assert.doesNotMatch(peerSelectHtml, /disabled/);
+
+  a.context.multiTask = { id: "rx2", peerName: "上游", direction: "receive", state: "complete", created: "2026-12-08T10:00:00Z", total: 20, done: 20, storageDir: "/tmp/rx2", files: [{ name: "a.txt", size: 10, state: "complete" }, { name: "b.txt", size: 10, state: "complete" }] };
+  const rxHtml = a.run("transferCard(multiTask)");
+  assert.match(rxHtml, /data-transfer-action="save-all"/);
+  assert.match(rxHtml, /data-transfer-action="open-dir"/);
+});
+
+test("unpair confirmation distinguishes disabled vs remaining active group shares", () => {
+  const a = app();
+  a.run(`state.data = {
+    device: { id: "local" },
+    pairedDevices: [{ id: "peerC", name: "设备C", online: true }, { id: "peerB", name: "桌面B", online: true }],
+    shares: [{
+      id: "s1", name: "项目文档", state: "active", localRole: "collaborator",
+      members: [
+        { deviceId: "peerB", role: "collaborator", state: "active" },
+        { deviceId: "peerC", role: "follower", state: "active" }
+      ]
+    }]
+  }`);
+  a.run('openUnpair("peerC")');
+  const html = a.node("#modal-content").innerHTML;
+  assert.doesNotMatch(html, /个同步文件夹将停用/);
+  assert.match(html, /其余 1 个多设备文件夹将继续与其他设备同步/);
+});
+
+test("streamlined dialogs omit filler intros, pair code sanitizes paste, and transfer batch bar summarizes", () => {
+  const a = app();
+  a.run(`state.data = {
+    device: { id: "local", name: "MacBook", platform: "darwin", addresses: ["192.168.1.18:45123"] },
+    pairedDevices: [{ id: "desk", name: "台式机", online: true }],
+    nearbyDevices: [],
+    pairingRequests: [{ id: "r1", deviceName: "台式机", code: "381462", expiresAt: new Date(Date.now() + 50000).toISOString() }],
+    shareInvitations: [],
+    shares: [{ id: "s1", name: "工作区", path: "/Users/demo/work", state: "active", localRole: "collaborator", autoSync: true, intervalSeconds: 30, members: [{ deviceId: "desk", role: "collaborator", state: "active" }], status: { state: "synced" } }],
+    conflicts: [],
+    activities: []
+  }`);
+  a.run("renderAttention()");
+  assert.match(a.node("#attention-list").innerHTML, /pair-code-copy" data-copy="381462"/);
+
+  a.run("openDeviceSettings()");
+  assert.doesNotMatch(a.node("#modal-content").innerHTML, /modal-intro/);
+
+  a.run('openEdit("s1")');
+  assert.doesNotMatch(a.node("#modal-content").innerHTML, /modal-intro/);
+
+  a.run("openShareInvite()");
+  assert.doesNotMatch(a.node("#modal-content").innerHTML, /modal-intro/);
+  assert.match(a.node("#modal-content").innerHTML, /id="role-note" data-collaborator-note="" hidden/);
+
+  const codeField = { id: "pair-code-input", value: "381 4-629" };
+  a.listeners.input({ target: codeField });
+  assert.equal(codeField.value, "381462");
+
+  a.run('const module = {exports:{}};');
+  a.run(fs.readFileSync(path.join(__dirname, "../internal/webui/static/transfer.js"), "utf8").split('if (typeof document !== "undefined")')[0]);
+  a.node("#transfer-peer").value = "desk";
+  a.run('transferUI.files = [{ name: "a.pdf", size: 1024 }, { name: "b.zip", size: 2048 }]; updateTransferSelection()');
+  assert.equal(a.node("#transfer-selection-bar").hidden, false);
+  assert.match(a.node("#transfer-selection-summary").textContent, /已选 2 个文件 · 3\.0 KiB/);
+  assert.equal(a.node("#transfer-peer-note").hidden, true);
+});
+
+test("conditional ETag polling skips DOM render on 304 and recovers on 200", async () => {
+  const a = app();
+  let mode = "200-v1";
+  const sentHeaders = [];
+  a.context.fetch = async (url, options) => {
+    sentHeaders.push(options?.headers || {});
+    if (mode === "304") {
+      return { ok: false, status: 304, headers: { get: () => '"v1"' }, json: async () => ({}) };
+    }
+    const tag = mode === "200-v1" ? '"v1"' : '"v2"';
+    const name = mode === "200-v1" ? "主机A" : "主机A-更新";
+    return {
+      ok: true, status: 200,
+      headers: { get: key => key === "ETag" ? tag : null },
+      json: async () => ({
+        device: { id: "self", name, platform: "linux", addresses: ["127.0.0.1:45123"] },
+        shares: [], pairedDevices: [], nearbyDevices: [], pairingRequests: [], shareInvitations: [], conflicts: [], activities: []
+      })
+    };
+  };
+  await a.run("refresh(true)");
+  const initialWrites = a.node("#device-card").writes;
+  assert.equal(initialWrites, 1);
+
+  mode = "304";
+  await a.run("refresh(true)");
+  assert.equal(sentHeaders.at(-1)["If-None-Match"], '"v1"');
+  assert.equal(a.node("#device-card").writes, initialWrites);
+
+  mode = "200-v2";
+  await a.run("refresh(true)");
+  assert.equal(a.node("#device-card").writes, initialWrites + 1);
+  assert.match(a.node("#device-card").innerHTML, /主机A-更新/);
+});
+
+test("conflict pagination, merge marker live hint, and Escape on inline member confirm", async () => {
+  const a = app();
+  const pendingConflicts = Array.from({ length: 25 }, (_, i) => ({
+    id: `c-${i}`, shareId: "s1", shareName: "资料", path: `doc-${i}.md`,
+    kind: "modify-modify", localDevice: "A", remoteDevice: "B", status: "pending"
+  }));
+  a.run(`state.data = { shares: [{ id: "s1", name: "资料" }], conflicts: ${JSON.stringify(pendingConflicts)} }`);
+  a.run("renderConflicts()");
+  assert.equal(a.node("#conflict-count").textContent, "25 个待解决");
+  assert.equal(a.node("#conflict-more").hidden, false);
+  assert.equal((a.node("#conflict-list").innerHTML.match(/resolve-conflict/g) || []).length, 20);
+
+  await a.listeners.click({ target: { closest: sel => sel === "#conflict-more" ? {} : null, classList: { contains: () => false }, matches: () => false } });
+  assert.equal(a.node("#conflict-more").hidden, true);
+  assert.equal((a.node("#conflict-list").innerHTML.match(/resolve-conflict/g) || []).length, 25);
+
+  // Live merge marker hint updates as conflict markers are edited away.
+  const editor = a.node("#merge-content");
+  const hint = a.node("#merge-marker-note");
+  editor.value = "<<<<<<< A\nfoo\n=======\nbar\n>>>>>>> B\n";
+  a.run("updateMergeMarkerHint()");
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, "含 1 处冲突标记");
+  editor.value = "merged cleanly\n";
+  a.listeners.input({ target: { id: "merge-content" } });
+  assert.equal(hint.hidden, true);
+
+  // Escape cancels open inline .member-confirm before dismissing the modal.
+  a.run('openModal("<h2>同步设置</h2>", "edit")');
+  let cancelledMemberConfirm = false;
+  a.node("#modal-content").querySelector = sel => sel.includes(".member-confirm") ? { click() { cancelledMemberConfirm = true; } } : null;
+  a.listeners.keydown({ key: "Escape", preventDefault() {} });
+  assert.equal(cancelledMemberConfirm, true);
+  assert.equal(a.run("state.modal"), "edit");
+
+  a.node("#modal-content").querySelector = () => null;
+  a.listeners.keydown({ key: "Escape", preventDefault() {} });
+  assert.equal(a.run("state.modal"), null);
+});
+
+test("transfer progress formatting reports clear percentage and byte counts across edge cases", () => {
+  const { formatTransferProgress } = require("../internal/webui/static/transfer.js");
+  assert.deepEqual(formatTransferProgress(0, 0), { amount: 0, label: "0%" });
+  assert.deepEqual(formatTransferProgress(0, 4096), { amount: 0, label: "0%" });
+  assert.deepEqual(formatTransferProgress(1024, 4096), { amount: 25, label: "25%（1.0 KiB / 4.0 KiB）" });
+  assert.deepEqual(formatTransferProgress(5000, 4096), { amount: 100, label: "100%（4.0 KiB / 4.0 KiB）" });
+});
+
+test("conflictKind reflects local vs remote deletion perspective and pairing actions URL-encode IDs", async () => {
+  const a = app();
+  assert.equal(a.run('conflictKind({ kind: "modify-delete", localExists: false, remoteExists: true })'), "本机删除、对端修改");
+  assert.equal(a.run('conflictKind({ kind: "modify-delete", localExists: true, remoteExists: false })'), "本机修改、对端删除");
+  assert.equal(a.run('conflictKind("add-add")'), "双方同名新建");
+
+  const requested = [];
+  a.context.fetch = async url => {
+    requested.push(url);
+    return { ok: false, status: 400, json: async () => ({ error: "配对请求不存在或已经过期" }) };
+  };
+  const button = { dataset: { id: "../../paired-devices/peer-1" }, disabled: false };
+  await a.listeners.click({
+    target: {
+      closest: sel => sel === ".reject-pair" ? button : null,
+      classList: { contains: () => false },
+      matches: () => false
+    }
+  });
+  assert.equal(requested[0], "/api/pair/requests/..%2F..%2Fpaired-devices%2Fpeer-1");
+  assert.equal(requested[1], "/api/status");
+  assert.equal(button.disabled, false);
+});

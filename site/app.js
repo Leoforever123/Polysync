@@ -106,6 +106,116 @@ async function refreshRelease() {
     // Offline visitors can still use the explicitly versioned links shipped with the page.
   }
 }
+
+const stageScenes = {
+  sync: {
+    left: "已保存 · 刚刚",
+    right: "已同步 · SHA-256 ✓",
+    link: "LAN · 0 字节经云端",
+    title: "项目工作区 /",
+    badge: "mDNS 自动发现 · Ed25519 已固定",
+    files: [
+      ["design-spec.md", "双向一致 · 18 KB"],
+      ["prototype.fig", "局域网直传完成 · 42 MB"],
+      ["notes.txt", "共同基线已更新"],
+    ],
+  },
+  transfer: {
+    left: "后台发送 · 100%",
+    right: "自动暂存 · 已校验",
+    link: "内网直传 · 关页继续发",
+    title: "随传暂存区 /",
+    badge: "无需建同步目录 · 单批 16 GiB",
+    files: [
+      ["demo-4k-cut.mp4", "已收件并校验 · 1.8 GiB"],
+      ["release-build.zip", "已收件并校验 · 312 MB"],
+      ["slides-final.pdf", "可一键另存到任意位置 · 24 MB"],
+    ],
+  },
+  merge: {
+    left: "离线编辑第 1 行",
+    right: "并行补充第 18 行",
+    link: "保留双端版本 · 零覆盖",
+    title: "研发周报.md",
+    badge: "行级三方合并 · 历史副本已归档",
+    files: [
+      ["第 1–8 行（MacBook）", "无冲突段落 · 自动合并"],
+      ["第 18–26 行（台式主机）", "无冲突段落 · 自动合并"],
+      ["history/研发周报.md", "覆盖前原件已留档保护"],
+    ],
+  },
+};
+
+function initLanStage() {
+  if (typeof window === "undefined") return;
+  const stage = document.querySelector("#lan-stage");
+  if (!stage) return;
+  const tabs = [...stage.querySelectorAll(".stage-tab")];
+  if (!tabs.length) return;
+  const feed = document.querySelector("#stage-feed");
+  const keys = Object.keys(stageScenes);
+  let activeIndex = 0;
+  let hovered = false;
+  let focused = false;
+  let manual = false;
+
+  function applyScene(key, announce = false) {
+    const scene = stageScenes[key];
+    if (!scene) return;
+    activeIndex = keys.indexOf(key);
+    if (feed) feed.setAttribute("aria-live", announce ? "polite" : "off");
+    stage.dataset.pulsing = "true";
+    window.setTimeout(() => { delete stage.dataset.pulsing; }, 180);
+    for (const tab of tabs) {
+      const selected = tab.dataset.scene === key;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.setAttribute("tabindex", selected ? "0" : "-1");
+    }
+    document.querySelector("#stage-left-state").textContent = scene.left;
+    document.querySelector("#stage-right-state").textContent = scene.right;
+    document.querySelector("#stage-link-label").textContent = scene.link;
+    document.querySelector("#stage-title").textContent = scene.title;
+    document.querySelector("#stage-badge").textContent = scene.badge;
+    const list = document.querySelector("#stage-files");
+    list.replaceChildren(...scene.files.map(([name, status]) => {
+      const item = document.createElement("li");
+      const left = document.createElement("span");
+      const right = document.createElement("em");
+      left.textContent = name;
+      right.textContent = status;
+      item.append(left, right);
+      return item;
+    }));
+  }
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => { manual = true; applyScene(tab.dataset.scene, true); });
+    tab.addEventListener("keydown", event => {
+      if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      manual = true;
+      let nextIndex = tabs.indexOf(tab);
+      if (event.key === "Home") nextIndex = 0;
+      else if (event.key === "End") nextIndex = tabs.length - 1;
+      else nextIndex = (nextIndex + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      const next = tabs[nextIndex];
+      next.focus();
+      applyScene(next.dataset.scene, true);
+    });
+  }
+  stage.addEventListener("mouseenter", () => { hovered = true; });
+  stage.addEventListener("mouseleave", () => { hovered = false; });
+  stage.addEventListener("focusin", () => { focused = true; });
+  stage.addEventListener("focusout", () => { focused = false; });
+
+  if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    window.setInterval(() => {
+      if (!manual && !hovered && !focused && !document.hidden) applyScene(keys[(activeIndex + 1) % keys.length], false);
+    }, 4600);
+  }
+}
+
 filterDownloads();
 selectRecommendation();
+initLanStage();
 refreshRelease().then(() => { filterDownloads(); selectRecommendation(); });

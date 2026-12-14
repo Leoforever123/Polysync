@@ -27,6 +27,12 @@ func revisionManifest(entries []model.Entry) map[string]model.Entry {
 }
 
 func observeGroup(state *model.GroupState, files map[string]model.Entry, device string, writable bool) error {
+	_, err := observeGroupChanged(state, files, device, writable)
+	return err
+}
+
+func observeGroupChanged(state *model.GroupState, files map[string]model.Entry, device string, writable bool) (bool, error) {
+	changed := len(state.Pending) > 0
 	// Pending contains the intended state before a previous interrupted commit.
 	// Only absorb versions whose content actually reached the working tree.
 	for name, rev := range state.Pending {
@@ -39,10 +45,11 @@ func observeGroup(state *model.GroupState, files map[string]model.Entry, device 
 		if old, ok := state.Records[n]; ok && e.Hash == old.Hash && e.Size != old.Size {
 			old.Size = e.Size
 			state.Records[n] = old
+			changed = true
 		}
 	}
 	if !writable {
-		return nil
+		return changed, nil
 	}
 	update := func(name string, e model.Entry) error {
 		old := state.Records[name]
@@ -63,21 +70,55 @@ func observeGroup(state *model.GroupState, files map[string]model.Entry, device 
 			next.Parent = &model.GroupAncestor{Hash: old.Hash, Clock: old.Clock}
 		}
 		state.Records[name] = next
+		changed = true
 		return nil
 	}
 	for name, e := range files {
 		if err := update(name, e); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for name, rev := range state.Records {
 		if _, ok := files[name]; !ok && rev.Hash != "" {
 			if err := update(name, model.Entry{}); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	return nil
+	return changed, nil
+}
+
+func groupAncestorEqual(a, b *model.GroupAncestor) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Hash == b.Hash && maps.Equal(a.Clock, b.Clock)
+}
+
+func groupRevisionEqual(a, b model.GroupRevision) bool {
+	if a.Entry != b.Entry || a.ConflictOrigin != b.ConflictOrigin || !maps.Equal(a.Clock, b.Clock) || !groupAncestorEqual(a.Parent, b.Parent) || len(a.Forks) != len(b.Forks) {
+		return false
+	}
+	for id, fa := range a.Forks {
+		fb, ok := b.Forks[id]
+		if !ok || fa[0].Hash != fb[0].Hash || fa[1].Hash != fb[1].Hash || !maps.Equal(fa[0].Clock, fb[0].Clock) || !maps.Equal(fa[1].Clock, fb[1].Clock) {
+			return false
+		}
+	}
+	return true
+}
+
+func revisionsEqual(a, b model.Revisions) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !groupRevisionEqual(va, vb) {
+			return false
+		}
+	}
+	return true
 }
 
 func dominates(a, b map[string]uint64) bool {
@@ -119,8 +160,16 @@ func validateGroupOffer(shareID string, records model.Revisions, readOnly bool) 
 }
 
 func validHex(hash string, size int) bool {
-	decoded, err := hex.DecodeString(hash)
-	return err == nil && len(decoded) == size && hash == strings.ToLower(hash)
+	if len(hash) != size*2 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func validClock(clock map[string]uint64) bool {

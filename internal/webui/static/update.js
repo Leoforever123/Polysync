@@ -1,10 +1,11 @@
-const updateUI = { token: "", timer: null, generation: 0, installing: false };
+const updateUI = { token: "", timer: null, generation: 0, installing: false, lastState: null };
 function updateButtonState(s) {
   const busy = ["checking", "downloading", "installing"].includes(s.phase);
   return { check: !busy, download: !busy && s.available && s.supported && s.phase !== "ready", install: s.phase === "ready" && s.supported };
 }
 function showUpdateState(s) {
   if (state.modal !== "update") return;
+  updateUI.lastState = s;
   updateUI.token = s.token;
   $("#update-current").textContent = s.current;
   $("#update-latest").textContent = s.latest ? "最新正式版本：" + s.latest : "尚未检查最新版本";
@@ -35,7 +36,7 @@ function openUpdates() {
   clearTimeout(updateUI.timer);
   const generation = ++updateUI.generation;
   updateUI.token = "";
-  openModal(`<h2 id="modal-title">版本与更新</h2><p class="modal-intro">当前版本 <strong id="update-current">正在读取…</strong></p><p class="muted">局域网 TCP 直连 · SHA-256 文件校验${state.data ? " · 协议 v" + escapeHTML(state.data.protocolVersion) : ""}</p><p id="update-latest"></p><p id="update-message" role="status">正在读取更新状态…</p><progress id="update-progress" aria-label="安装包下载进度" hidden></progress><p class="muted" id="update-platform" hidden>当前系统暂不支持应用内安装，请从官网下载对应版本。</p><p class="muted">下载完成后可安装并重启。正在同步或传输时，请完成任务后再安装。</p><div class="modal-actions"><button class="button ghost" id="update-check" disabled>检查更新</button><button class="button ghost" id="update-download" hidden disabled>下载安装包</button><button class="button primary" id="update-install" hidden disabled>安装并重启</button></div>`, "update");
+  openModal(`<h2 id="modal-title">版本与更新</h2><p class="modal-intro">当前版本 <strong id="update-current">正在读取…</strong>${state.data ? ` · 协议 v${escapeHTML(state.data.protocolVersion)}` : ""}</p><p id="update-latest"></p><p id="update-message" role="status">正在读取更新状态…</p><progress id="update-progress" aria-label="安装包下载进度" hidden></progress><p class="muted update-links" id="update-platform" hidden>当前系统不支持应用内安装，可前往 <a href="https://leoforever123.github.io/Polysync/#downloads" target="_blank" rel="noopener">官网下载页</a> 或 <a href="https://github.com/Leoforever123/Polysync/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 更新。</p><div class="modal-actions"><button class="button ghost" id="update-check" disabled>检查更新</button><button class="button ghost" id="update-download" hidden disabled>下载安装包</button><button class="button primary" id="update-install" hidden disabled>安装并重启</button></div>`, "update");
   refreshUpdate(generation);
 }
 if (typeof document !== "undefined") {
@@ -51,7 +52,11 @@ if (typeof document !== "undefined") {
       const s = await api("/api/update/" + id.slice(7), { method: "POST", headers: { "Content-Type": "application/json", "X-PolySync-Update-Token": updateUI.token }, body: "{}" });
       if (generation === updateUI.generation) showUpdateState(s);
     } catch (error) {
-      if (state.modal === "update" && generation === updateUI.generation) $("#update-message").textContent = error.message;
+      if (state.modal === "update" && generation === updateUI.generation) {
+        if (updateUI.lastState) showUpdateState(updateUI.lastState);
+        else $("#update-check").disabled = false;
+        $("#update-message").textContent = error.message;
+      }
     }
     if (state.modal === "update" && generation === updateUI.generation) updateUI.timer = setTimeout(() => refreshUpdate(generation), 1500);
   });

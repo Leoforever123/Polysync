@@ -44,10 +44,7 @@ func shareMember(share model.Share, id string) (model.ShareMember, bool) {
 }
 
 func (s *Service) groupControl(ctx context.Context, device model.PairedDevice, address, op string, request any) error {
-	if address == "" {
-		return errors.New("设备没有可用地址")
-	}
-	conn, err := s.dialTLS(ctx, address, &device)
+	conn, usedAddress, err := s.dialPaired(ctx, device, address)
 	if err != nil {
 		return err
 	}
@@ -75,6 +72,7 @@ func (s *Service) groupControl(ctx context.Context, device model.PairedDevice, a
 		}
 		return errors.New(result.Message)
 	}
+	s.touchPairedDevice(device.ID, "", usedAddress)
 	return nil
 }
 
@@ -187,6 +185,7 @@ func (s *Service) inviteGroup(ctx context.Context, seed model.Share, member memb
 	if err != nil {
 		return group, fmt.Errorf("邀请待发送，可以在文件夹中重试：%w", err)
 	}
+	s.log("info", group.ID, "已向 “"+dev.Name+"” 发送文件夹同步邀请")
 	return group, nil
 }
 
@@ -230,15 +229,19 @@ func (s *Service) handleGroupInvite(conn *tls.Conn, f *protocol.Framer, hello pr
 		}
 	}
 	inv := model.ShareInvitation{ID: req.ID, ShareID: req.ShareID, Name: req.Name, DeviceID: dev.ID, DeviceName: dev.Name, Address: remoteAddress(conn.RemoteAddr(), hello.ListenPort), CreatedAt: time.Now(), Role: req.Role, AllowWriteBack: req.AllowWriteBack}
+	s.touchPairedDevice(dev.ID, hello.DeviceName, inv.Address)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if prior, ok := s.shareInvitations[inv.ID]; ok && (prior.DeviceID != inv.DeviceID || prior.ShareID != inv.ShareID || prior.Role != inv.Role || prior.AllowWriteBack != inv.AllowWriteBack) {
+		s.mu.Unlock()
 		return errors.New("邀请与之前的授权不一致")
 	}
 	if err := s.store.SaveShareInvitation(inv); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.shareInvitations[inv.ID] = inv
+	s.mu.Unlock()
+	s.log("info", "", "收到来自 “"+dev.Name+"” 的文件夹同步邀请 “"+inv.Name+"”")
 	return f.WriteJSON(protocol.Result{Type: "result", OK: true})
 }
 
@@ -254,12 +257,13 @@ func (s *Service) handleGroupAccept(conn *tls.Conn, f *protocol.Framer, hello pr
 	if req.Type != "group_accept" || req.ID == "" {
 		return errors.New("无效的邀请确认")
 	}
+	peerAddr := remoteAddress(conn.RemoteAddr(), hello.ListenPort)
 	_, err = s.editGroup(req.ShareID, func(sh *model.Share, exists bool) error {
 		if exists && sh.LocalRole == model.RoleCollaborator && sh.State != "unpaired" {
 			for i, m := range sh.Members {
 				if m.DeviceID == dev.ID && m.InvitationID == req.ID {
 					sh.Members[i].State = "active"
-					sh.Members[i].Address = remoteAddress(conn.RemoteAddr(), hello.ListenPort)
+					sh.Members[i].Address = peerAddr
 					sh.RefreshMembers()
 					return nil
 				}
@@ -270,6 +274,8 @@ func (s *Service) handleGroupAccept(conn *tls.Conn, f *protocol.Framer, hello pr
 	if err != nil {
 		return err
 	}
+	s.touchPairedDevice(dev.ID, hello.DeviceName, peerAddr)
+	s.log("success", req.ShareID, "“"+dev.Name+"” 已接受文件夹同步邀请")
 	return f.WriteJSON(protocol.Result{Type: "result", OK: true})
 }
 
@@ -346,6 +352,7 @@ func (s *Service) acceptGroup(ctx context.Context, inv model.ShareInvitation, di
 	if err != nil {
 		return group, err
 	}
+	s.log("success", group.ID, "已接受来自 “"+device.Name+"” 的同步邀请")
 	go func() { _ = s.SyncShare(s.ctx, group.ID, true) }()
 	return group, nil
 }

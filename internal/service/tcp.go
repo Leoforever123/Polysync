@@ -70,35 +70,49 @@ func (s *Service) syncShareLocked(ctx context.Context, share model.Share, manual
 }
 
 func (s *Service) syncLegacyLocked(ctx context.Context, share model.Share, manual bool) error {
+	_, err := s.syncLegacyWithStats(ctx, share, manual, true)
+	return err
+}
+
+func (s *Service) syncLegacyWithStats(ctx context.Context, share model.Share, manual, standalone bool) (groupStats, error) {
+	fail := func(shareID string, err error) (groupStats, error) {
+		if standalone {
+			return groupStats{}, s.syncFailed(shareID, err)
+		}
+		if errors.Is(err, errRootPaused) {
+			return groupStats{}, err
+		}
+		if sh, ok := s.store.Share(shareID); ok && sh.RootID != "" && s.ctx.Err() == nil {
+			if unavailable := rootidentity.Check(sh.Path, sh.RootID); unavailable != nil {
+				return groupStats{}, rootPauseError(unavailable)
+			}
+		}
+		return groupStats{}, err
+	}
 	ctx, volume, err := s.openVolume(ctx, share, true)
 	if err != nil {
-		return err
+		return groupStats{}, err
 	}
 	defer volume.dir.Close()
 	shareID := share.ID
 	now := time.Now()
-	s.updateStatus(shareID, func(status *model.RuntimeStatus) {
-		status.State = "syncing"
-		status.Message = "正在连接设备…"
-		status.LastAttempt = now
-	})
+	if standalone {
+		s.updateStatus(shareID, func(status *model.RuntimeStatus) {
+			status.State = "syncing"
+			status.Message = "正在连接设备…"
+			status.LastAttempt = now
+		})
+	}
 	if share.PeerDeviceID == "" {
-		return s.syncFailed(shareID, errors.New("旧版同步空间需要先完成设备配对并重新邀请"))
+		return fail(shareID, errors.New("旧版同步空间需要先完成设备配对并重新邀请"))
 	}
 	pairedDevice, paired := s.store.PairedDevice(share.PeerDeviceID)
 	if !paired {
-		return s.syncFailed(shareID, errors.New("对端设备尚未配对"))
+		return fail(shareID, errors.New("对端设备尚未配对"))
 	}
-	address := share.PeerAddress
-	if address == "" {
-		address = pairedAddress(pairedDevice)
-	}
-	if address == "" {
-		return s.syncFailed(shareID, errors.New("配对设备没有可用地址"))
-	}
-	connection, err := s.dialTLS(ctx, address, &pairedDevice)
+	connection, address, err := s.dialPaired(ctx, pairedDevice, share.PeerAddress)
 	if err != nil {
-		return s.syncFailed(shareID, fmt.Errorf("连接 %s 失败: %w", address, err))
+		return fail(shareID, fmt.Errorf("连接设备失败: %w", err))
 	}
 	defer connection.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = connection.Close() })
@@ -113,71 +127,72 @@ func (s *Service) syncLegacyLocked(ctx context.Context, share model.Share, manua
 		DeviceName: config.DeviceName, ListenPort: s.listenPort, Manual: manual, Operation: "sync",
 	}
 	if err := framer.WriteJSON(hello); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	var response responseFrame
 	if err := framer.ReadJSON(&response); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if response.Type != "challenge" {
-		return s.syncFailed(shareID, remoteError(response))
+		return fail(shareID, remoteError(response))
 	}
-	pairedDevice.Name = response.ServerDeviceName
-	pairedDevice.Addresses = []string{address}
-	pairedDevice.LastSeen = time.Now()
-	_ = s.store.SavePairedDevice(pairedDevice)
+	s.touchPairedDevice(pairedDevice.ID, response.ServerDeviceName, address)
 
-	s.updateStatus(shareID, func(status *model.RuntimeStatus) {
-		status.Message = "正在扫描文件…"
-		status.PeerName = response.ServerDeviceName
-	})
+	if standalone {
+		s.updateStatus(shareID, func(status *model.RuntimeStatus) {
+			status.Message = "正在扫描文件…"
+			status.PeerName = response.ServerDeviceName
+		})
+	}
 	manifest, err := volume.scan(ctx)
 	if err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := s.cacheObjects(volume, manifest); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	request := protocol.SyncRequest{
 		Type: "sync_request", Manifest: manifest, ResolvedConflicts: s.resolvedConflictIDs(share.ID),
 	}
 	if err := volume.check(); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := framer.WriteJSON(request); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	response = responseFrame{}
 	if err := framer.ReadJSON(&response); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if response.Type != "plan" {
-		return s.syncFailed(shareID, remoteError(response))
+		return fail(shareID, remoteError(response))
 	}
 	plan := response.Plan
 	resolved := response.ResolvedConflicts
 	historyRoot := filepath.Join(s.store.Dir(), "history", share.ID)
-	s.updateStatus(shareID, func(status *model.RuntimeStatus) { status.Message = "正在传输文件…" })
+	if standalone {
+		s.updateStatus(shareID, func(status *model.RuntimeStatus) { status.Message = "正在传输文件…" })
+	}
 
 	for _, transfer := range plan.ClientSends {
 		if err := syncer.SendFile(ctx, framer, share.Path, transfer); err != nil {
-			return s.syncFailed(shareID, err)
+			return fail(shareID, err)
 		}
 	}
 	if err := volume.check(); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := framer.WriteJSON(protocol.Marker{Type: "uploads_done"}); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	for _, filePath := range plan.ClientDeletes {
 		if err := syncer.DeletePlannedFile(ctx, share.Path, filePath, historyRoot, scannedHash(manifest, filePath)); err != nil {
-			return s.syncFailed(shareID, err)
+			return fail(shareID, err)
 		}
 	}
 	for _, transfer := range plan.ServerSends {
 		if err := syncer.ReceiveFile(ctx, framer, share.Path, historyRoot, transfer, scannedHash(manifest, transfer.Dest)); err != nil {
-			return s.syncFailed(shareID, err)
+			return fail(shareID, err)
 		}
 	}
 	var complete responseFrame
@@ -188,42 +203,58 @@ func (s *Service) syncLegacyLocked(ctx context.Context, share model.Share, manua
 				err = remoteError(complete)
 			}
 		}
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
-	finalManifest, err := volume.scan(ctx)
-	if err != nil {
-		return s.syncFailed(shareID, err)
-	}
-	if err := s.cacheObjects(volume, finalManifest); err != nil {
-		return s.syncFailed(shareID, err)
+	var finalManifest []model.Entry
+	if len(plan.ClientSends) == 0 && len(plan.ClientDeletes) == 0 && len(plan.ServerSends) == 0 && len(plan.Conflicts) == 0 {
+		if err := volume.check(); err != nil {
+			return fail(shareID, err)
+		}
+		finalManifest = manifest
+	} else {
+		finalManifest, err = volume.scan(ctx)
+		if err != nil {
+			return fail(shareID, err)
+		}
+		if err := s.cacheObjects(volume, finalManifest); err != nil {
+			return fail(shareID, err)
+		}
 	}
 	if err := s.savePlanConflicts(share, plan, false, config.DeviceName, pairedDevice.Name); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := framer.WriteJSON(protocol.Ack{Type: "ack", Manifest: finalManifest}); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	response = responseFrame{}
 	if err := framer.ReadJSON(&response); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if response.Type != "result" || !response.OK {
-		return s.syncFailed(shareID, remoteError(response))
+		return fail(shareID, remoteError(response))
 	}
 	if err := volume.check(); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := s.store.SaveBaseline(share.ID, response.ServerDeviceID, finalManifest); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := s.autoResolveConflicts(share.ID, finalManifest); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
 	if err := s.markConflictsResolved(share.ID, resolved); err != nil {
-		return s.syncFailed(shareID, err)
+		return fail(shareID, err)
 	}
-	s.syncSucceeded(shareID, response.ServerDeviceName, len(plan.ClientSends), len(plan.ServerSends), len(plan.Conflicts))
-	return nil
+	stats := groupStats{
+		sent:      len(plan.ClientSends),
+		received:  len(plan.ServerSends),
+		deleted:   len(plan.ClientDeletes),
+		conflicts: len(plan.Conflicts),
+	}
+	if standalone {
+		s.syncSucceeded(shareID, response.ServerDeviceName, stats.sent, stats.received, stats.conflicts)
+	}
+	return stats, nil
 }
 
 func (s *Service) handleConnection(ctx context.Context, connection *tls.Conn) {
@@ -422,16 +453,26 @@ func (s *Service) handleConnection(ctx context.Context, connection *tls.Conn) {
 		s.syncFailed(share.ID, err)
 		return
 	}
-	finalManifest, err := volume.scan(ctx)
-	if err != nil {
-		_ = writeSyncError(framer, "scan", err)
-		s.syncFailed(share.ID, err)
-		return
-	}
-	if err := s.cacheObjects(volume, finalManifest); err != nil {
-		_ = writeSyncError(framer, "objects", err)
-		s.syncFailed(share.ID, err)
-		return
+	var finalManifest []model.Entry
+	if len(plan.ClientSends) == 0 && len(plan.ServerDeletes) == 0 && len(plan.ServerSends) == 0 && len(plan.Conflicts) == 0 {
+		if err := volume.check(); err != nil {
+			_ = writeSyncError(framer, "scan", err)
+			s.syncFailed(share.ID, err)
+			return
+		}
+		finalManifest = serverManifest
+	} else {
+		finalManifest, err = volume.scan(ctx)
+		if err != nil {
+			_ = writeSyncError(framer, "scan", err)
+			s.syncFailed(share.ID, err)
+			return
+		}
+		if err := s.cacheObjects(volume, finalManifest); err != nil {
+			_ = writeSyncError(framer, "objects", err)
+			s.syncFailed(share.ID, err)
+			return
+		}
 	}
 	if err := s.savePlanConflicts(share, plan, true, config.DeviceName, hello.DeviceName); err != nil {
 		_ = writeError(framer, "conflict", err.Error())
@@ -461,6 +502,7 @@ func (s *Service) handleConnection(ctx context.Context, connection *tls.Conn) {
 	}
 	if err := s.markConflictsResolved(share.ID, request.ResolvedConflicts); err != nil {
 		_ = writeError(framer, "conflict", err.Error())
+		s.syncFailed(share.ID, err)
 		return
 	}
 	result := protocol.Result{
@@ -472,6 +514,7 @@ func (s *Service) handleConnection(ctx context.Context, connection *tls.Conn) {
 		ServerDeviceID   string `json:"serverDeviceId"`
 		ServerDeviceName string `json:"serverDeviceName"`
 	}{Result: result, ServerDeviceID: config.DeviceID, ServerDeviceName: config.DeviceName}); err != nil {
+		s.syncFailed(share.ID, err)
 		return
 	}
 	s.syncSucceeded(share.ID, hello.DeviceName, len(plan.ServerSends), len(plan.ClientSends), len(plan.Conflicts))
@@ -482,12 +525,7 @@ func (s *Service) learnPeer(share model.Share, hello protocol.Hello, remote net.
 	if peer == "" {
 		return
 	}
-	if device, exists := s.store.PairedDevice(hello.DeviceID); exists {
-		device.Name = hello.DeviceName
-		device.Addresses = []string{peer}
-		device.LastSeen = time.Now()
-		_ = s.store.SavePairedDevice(device)
-	}
+	s.touchPairedDevice(hello.DeviceID, hello.DeviceName, peer)
 	if share.LocalRole != "" {
 		m, ok := shareMember(share, hello.DeviceID)
 		if !ok || m.Address == peer {

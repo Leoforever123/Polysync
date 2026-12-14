@@ -22,6 +22,29 @@ const server = http.createServer((req, res) => {
       tag_name: 'v0.4.0', assets: ['polysync-windows-amd64.msi', 'polysync-windows-amd64.exe', 'polysync-0.4.0-1-x86_64.pkg.tar.zst', 'polysync_0.4.0-1_amd64.deb', 'polysync_0.4.0-1_arm64.deb'].map(name => ({name, browser_download_url: `https://github.com/Leoforever123/Polysync/releases/download/v0.4.0/${name}`})),
     } }));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    // Verify interactive LAN stage ARIA roving tabindex, Home/End/Arrow keys, and polite live region.
+    const tabs = page.locator('.stage-tab');
+    assert.equal(await tabs.nth(0).getAttribute('tabindex'), '0');
+    assert.equal(await tabs.nth(1).getAttribute('tabindex'), '-1');
+    assert.equal(await page.locator('#stage-feed').getAttribute('aria-live'), 'off');
+    await tabs.nth(0).focus();
+    await page.keyboard.press('End');
+    assert.equal(await tabs.nth(2).getAttribute('aria-selected'), 'true');
+    assert.equal(await tabs.nth(2).getAttribute('tabindex'), '0');
+    assert.equal(await tabs.nth(0).getAttribute('tabindex'), '-1');
+    assert.equal(await page.locator('#stage-feed').getAttribute('aria-live'), 'polite');
+    assert.equal(await page.locator('#stage-title').textContent(), '研发周报.md');
+    await page.keyboard.press('Home');
+    assert.equal(await tabs.nth(0).getAttribute('aria-selected'), 'true');
+
+    // Verify section rail alignment across hero and contrast-section.
+    const railDiff = await page.evaluate(() => {
+      const heroLeft = document.querySelector('.hero').getBoundingClientRect().left;
+      const contrastLeft = document.querySelector('.contrast-section .shell').getBoundingClientRect().left;
+      return Math.abs(heroLeft - contrastLeft);
+    });
+    assert.ok(railDiff < 1, `expected aligned section rails, got diff=${railDiff}`);
+
     const card = page.locator('.download-card[data-asset="polysync-windows-amd64.msi"]');
     const picker = page.getByLabel('安装到');
     await picker.selectOption('windows');
@@ -51,6 +74,8 @@ const server = http.createServer((req, res) => {
     await page.locator('#downloads').screenshot({path: path.join(screenshots, 'desktop.png')});
     await page.evaluate(() => scrollTo({top: 0, behavior: 'instant'}));
     await page.screenshot({path: path.join(screenshots, 'hero-light.png')});
+    await page.setViewportSize({ width: 320, height: 690 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'no horizontal overflow at 320px');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
     assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).scrollBehavior), 'auto');

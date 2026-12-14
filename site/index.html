@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="PolySync 是安全、自动、跨平台的局域网文件同步工具。">
+  <meta name="description" content="PolySync 是面向双机与多终端人群的本地网络直连同步工具。无需云盘与账号，通过局域网 TLS 1.3 加密直传文件夹与大文件。">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7f3">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111a15">
-  <title>PolySync — 让文件自然抵达每台设备</title>
+  <title>PolySync — 本地网络直连的多设备文件同步</title>
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -20,8 +20,9 @@
         <span>PolySync</span>
       </a>
       <div class="nav-links">
-        <a href="#features">功能</a>
-        <a href="#how-it-works">使用方式</a>
+        <a href="#why-local">为何本地直连</a>
+        <a href="#features">核心机制</a>
+        <a href="#how-it-works">三步开始</a>
         <a class="nav-github" href="https://github.com/Leoforever123/Polysync" target="_blank" rel="noreferrer">GitHub</a>
       </div>
       <a class="button small nav-download" href="#downloads">下载软件</a>
@@ -31,69 +32,149 @@
   <main id="top">
     <section class="hero shell">
       <div class="hero-copy">
-
-        <h1>换一台电脑，<br>接着做。</h1>
-        <p>PolySync 让局域网里的设备直接同步文件夹。两边同时编辑时，两个版本都会保留。</p>
+        <h1>两台电脑之间，<br>不必绕道云端。</h1>
+        <p>MacBook 与台式机接入同一网络，文件夹直接双向同步。不必为几行草稿频繁推 GitHub，也不用把私人资料交给限速云盘——数据只走本地网络，换台电脑打开就能接着做。</p>
         <div class="hero-actions">
           <a class="button primary" id="recommended-download" href="#downloads">
             <span>下载 PolySync</span>
             <small id="recommended-label">选择你的平台</small>
           </a>
-          <a class="text-link" href="#how-it-works">如何开始 <span aria-hidden="true">→</span></a>
+          <a class="text-link" href="#why-local">了解本地直连 <span aria-hidden="true">→</span></a>
         </div>
         <div class="platform-line" aria-label="支持的平台">
           <span>Windows</span><i></i><span>macOS</span><i></i><span>Linux</span><i></i><span>Android 实验版</span>
         </div>
       </div>
 
-      <figure class="hero-visual" aria-label="文件夹同步示意">
-        <div class="folder-cover" aria-hidden="true"><span>项目手稿</span><i></i><i></i></div>
-        <div class="device-track">
-          <div class="device"><i class="device-dot"></i><span>工作电脑</span><small>已保存</small></div>
-          <div class="device"><i class="device-dot"></i><span>随身电脑</span><small>已同步</small></div>
+      <figure class="hero-visual" id="lan-stage" aria-label="本地网络直连同步交互演示">
+        <div class="stage-bar">
+          <div class="stage-tabs" role="tablist" aria-label="演示场景">
+            <button type="button" class="stage-tab" role="tab" aria-selected="true" aria-controls="stage-feed" tabindex="0" data-scene="sync">双机同步</button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-feed" tabindex="-1" data-scene="transfer">大文件随传</button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-feed" tabindex="-1" data-scene="merge">同改合并</button>
+          </div>
+          <span class="stage-pill"><i class="live-dot" aria-hidden="true"></i>TLS 1.3 直连</span>
         </div>
-        <figcaption>同一个文件夹 · 设备间加密传输</figcaption>
+
+        <div class="topology" aria-hidden="true">
+          <div class="node-card">
+            <svg class="node-svg" viewBox="0 0 32 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="3" width="24" height="15" rx="2"/><path d="M1 20h30"/></svg>
+            <strong>MacBook</strong>
+            <small id="stage-left-state">已保存 · 刚刚</small>
+          </div>
+
+          <div class="link-bridge">
+            <div class="link-track"><i class="link-packet"></i></div>
+            <span class="link-caption" id="stage-link-label">LAN · 0 字节经云端</span>
+          </div>
+
+          <div class="node-card">
+            <svg class="node-svg" viewBox="0 0 32 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="17" height="13" rx="2"/><path d="M9 19h5m-2.5-3v3"/><rect x="23" y="3" width="6" height="16" rx="1.5"/><circle cx="26" cy="7" r=".9" fill="currentColor"/></svg>
+            <strong>台式主机</strong>
+            <small id="stage-right-state">已同步 · SHA-256 ✓</small>
+          </div>
+        </div>
+
+        <div class="stage-feed" id="stage-feed" role="region" aria-label="当前场景动态" aria-live="off">
+          <div class="feed-head">
+            <span class="feed-folder" id="stage-title">项目工作区 /</span>
+            <span class="feed-meta" id="stage-badge">mDNS 自动发现 · Ed25519 已固定</span>
+          </div>
+          <ul class="feed-list" id="stage-files">
+            <li><span>design-spec.md</span><em>双向一致 · 18 KB</em></li>
+            <li><span>prototype.fig</span><em>局域网直传完成 · 42 MB</em></li>
+            <li><span>notes.txt</span><em>共同基线已更新</em></li>
+          </ul>
+        </div>
+        <figcaption>同一局域网点对点加密交换 · 无需账号与第三方服务器</figcaption>
       </figure>
+    </section>
+
+    <section class="section contrast-section" id="why-local">
+      <div class="shell">
+        <div class="section-heading split-heading">
+          <h2>为拥有两台以上设备的人而造</h2>
+          <p>家里一台主力台式机、随身一台笔记本，或公司与书房交替办公——同步自己的文件，本不该绕地球一圈。</p>
+        </div>
+
+        <div class="contrast-ledger">
+          <div class="ledger-col ledger-old">
+            <h3>绕道云端的日常妥协</h3>
+            <dl>
+              <div>
+                <dt>把 GitHub 当临时网盘</dt>
+                <dd>改一半的草稿、本地配置与体积庞大的素材被迫塞进提交记录，既污染历史又受限于仓库配额。</dd>
+              </div>
+              <div>
+                <dt>折腾云盘会员与聊天传文件</dt>
+                <dd>先上传再下载受制于公网限速与订阅门槛；用聊天窗口互发文件，很快堆满“最终版_v3_改”。</dd>
+              </div>
+              <div>
+                <dt>敏感资料常驻外部服务器</dt>
+                <dd>未公开的代码、财务表格、个人笔记与研究手稿长期托管在第三方云端，隐私边界难以自控。</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="ledger-col ledger-new">
+            <h3>PolySync 本地网络直连</h3>
+            <dl>
+              <div>
+                <dt>接入同一网络，自动抵达</dt>
+                <dd>通过 mDNS 自动发现局域网设备，文件在两台电脑间点对点直传，直接跑满本地 Wi-Fi 或有线速率。</dd>
+              </div>
+              <div>
+                <dt>零账号、零云端、密钥归自己</dt>
+                <dd>无需注册登录。每台设备在本地生成 Ed25519 身份并经 TLS 1.3 端到端加密，0 字节流向外部服务器。</dd>
+              </div>
+              <div>
+                <dt>持续同步与临时随传合一</dt>
+                <dd>常用工作目录保持双向自动同步；临时发一份安装包或视频素材，拖进“随传”即在后台直达对方暂存区。</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="section shell" id="features">
       <div class="section-heading">
-        <h2>文件怎样到达另一台设备</h2>
+        <h2>克制而可靠的核心机制</h2>
       </div>
       <div class="feature-grid">
         <article class="feature feature-wide green-card">
           <div class="feature-copy">
-            <h3>附近设备，六位数字完成配对</h3>
-            <p>两台设备打开 PolySync，在一台上发起配对，另一台同意并显示验证码。验证一次，以后会自动认出对方。</p>
+            <h3>六位数字配对一次，此后自动相认</h3>
+            <p>首次连接时，接收端点击允许并显示 60 秒一次性六位验证码。双方完成签名核验后固定彼此公钥，之后创建多个同步文件夹或随传文件都无需重复验证。</p>
           </div>
           <div class="pairing-demo" aria-hidden="true">
-            <div class="pair-top"><span>配对验证码</span><i>02:00</i></div>
+            <div class="pair-top"><span>一次性配对码</span><i>剩余 58 秒</i></div>
             <div class="pair-code"><b>3</b><b>8</b><b>1</b><b>4</b><b>6</b><b>2</b></div>
-            <div class="pair-note"><span></span> 等待另一台设备输入</div>
+            <div class="pair-note">Ed25519 公钥指纹已双向固定</div>
           </div>
         </article>
 
         <article class="feature">
-          <h3>文件只走本地网络</h3>
-          <p>文件在已配对设备间加密传输。无需注册账号，也无需把资料交给云盘。</p>
+          <h3>多设备协作，或单向跟随</h3>
+          <p>主力机与笔记本可双向共同编辑同一文件夹；用于查阅的第三台设备可设为单向跟随，并按需在审阅改动清单后开启回传。</p>
         </article>
 
         <article class="feature">
-          <h3>同一文件夹，多台设备一起用</h3>
-          <p>工作电脑和笔记本可以共同编辑。只用来阅读的设备可以跟随其中一台，按需开启回传。临时发一份文件时，直接用随传。</p>
+          <h3>外置移动硬盘防换盘误删</h3>
+          <p>自动记住同步目录所在磁盘的真实身份。移动硬盘拔出或同盘符接入其他磁盘时自动安全暂停，不会把拔盘误判为删除同步到对端。</p>
         </article>
 
         <article class="feature feature-wide merge-card">
           <div class="merge-demo" aria-hidden="true">
-            <div class="merge-tabs"><span>共同版本</span><span class="active">这台电脑</span><span>另一台电脑</span></div>
-            <div class="code-row"><i>12</i><span>项目交付清单</span></div>
-            <div class="code-row removed"><i>13</i><span>周四 · <b>初稿</b></span></div>
-            <div class="code-row added"><i>13</i><span>周五 · <b>定稿</b></span></div>
-            <div class="merge-action">合并并保存</div>
+            <div class="merge-tabs"><span>共同旧版本</span><span class="active">MacBook</span><span>台式主机</span></div>
+            <div class="code-row"><i>12</i><span>项目交付清单（第一行已自动合并）</span></div>
+            <div class="code-row removed"><i>13</i><span>周四 · <b>MacBook 离线修改</b></span></div>
+            <div class="code-row added"><i>13</i><span>周五 · <b>台式机并行补充</b></span></div>
+            <div class="merge-action">保存行级合并结果 · 旧版已归档</div>
           </div>
           <div class="feature-copy">
-            <h3>同时修改，保留两份</h3>
-            <p>两边都改了同一份文件时，可以在控制台对照文本、选择版本或自己合并。旧版本也有归档。</p>
+            <h3>两边同时改，保留两份不丢稿</h3>
+            <p>当两台设备离线修改了同一份文件，不重叠的段落自动行级合并，冲突行在本地控制台清晰并排对照。每次覆盖或删除前均在本地保留历史归档。</p>
           </div>
         </article>
       </div>
@@ -101,13 +182,13 @@
 
     <section class="section workflow-section" id="how-it-works">
       <div class="shell">
-        <div class="section-heading centered">
-          <h2>第一次同步</h2>
+        <div class="section-heading">
+          <h2>三步连接你的设备</h2>
         </div>
         <ol class="steps">
-          <li><span>1</span><div><h3>启动并配对</h3><p>两台设备打开 PolySync，在附近设备列表中完成六位验证码配对。</p></div></li>
-          <li><span>2</span><div><h3>选择文件夹</h3><p>邀请一台设备，两边各选一次本地文件夹。以后可在同一个文件夹中继续邀请其他设备。</p></div></li>
-          <li><span>3</span><div><h3>查看同步结果</h3><p>设备同时在线时自动同步，也可以随时手动立即同步。</p></div></li>
+          <li><span>1</span><div><h3>启动并配对</h3><p>在两台设备上打开 PolySync，通过局域网自动发现或输入内网地址，输入六位验证码建立信任。</p></div></li>
+          <li><span>2</span><div><h3>绑定本地文件夹</h3><p>发送文件夹同步邀请，两边各选定本地目录；也可随时切换到“随传”直接投递临时文件。</p></div></li>
+          <li><span>3</span><div><h3>换台设备接着工作</h3><p>在线时自动校验差异并加密传输，支持按文件夹开关自动同步或从系统托盘一键触发。</p></div></li>
         </ol>
       </div>
     </section>
@@ -117,7 +198,7 @@
         <div>
           <h2>下载 PolySync</h2>
         </div>
-        <p>桌面版本 <b data-version>v0.5.3</b></p>
+        <p>当前发行版 <b data-version>v0.5.3</b></p>
       </div>
       <div id="platform-picker" hidden>
         <label for="download-platform">安装到</label>
@@ -128,39 +209,49 @@
       </div>
       <div class="download-grid" id="download-grid">
         <a class="download-card" data-platform="linux" data-package="arch-x86_64" data-asset="polysync-0.5.3-1-x86_64.pkg.tar.zst" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-0.5.3-1-x86_64.pkg.tar.zst">
-          <span class="os-icon linux" aria-hidden="true">⌁</span>
-          <span class="download-copy"><strong>Arch Linux</strong><small>x86_64 · 安装包</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6l4 4-4 4m6 0h4"/></svg></span>
+          <span class="download-copy"><strong>Arch Linux</strong><small>x86_64 · 安装包</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="linux" data-package="ubuntu-amd64" data-asset="polysync_0.5.3-1_amd64.deb" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync_0.5.3-1_amd64.deb">
-          <span class="os-icon linux" aria-hidden="true">⌁</span>
-          <span class="download-copy"><strong>Ubuntu</strong><small>x86_64 · DEB 安装包</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6l4 4-4 4m6 0h4"/></svg></span>
+          <span class="download-copy"><strong>Ubuntu</strong><small>x86_64 · DEB 安装包</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="linux" data-package="ubuntu-arm64" data-asset="polysync_0.5.3-1_arm64.deb" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync_0.5.3-1_arm64.deb">
-          <span class="os-icon linux" aria-hidden="true">⌁</span>
-          <span class="download-copy"><strong>Ubuntu ARM64</strong><small>ARM64 · DEB 安装包</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6l4 4-4 4m6 0h4"/></svg></span>
+          <span class="download-copy"><strong>Ubuntu ARM64</strong><small>ARM64 · DEB 安装包</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="windows" data-asset="polysync-windows-amd64.msi" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-windows-amd64.msi">
-          <span class="os-icon windows" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-          <span class="download-copy"><strong>Windows</strong><small>x64 · MSI 安装包</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3.5" y="3.5" width="5.5" height="5.5" rx="1"/><rect x="11" y="3.5" width="5.5" height="5.5" rx="1"/><rect x="3.5" y="11" width="5.5" height="5.5" rx="1"/><rect x="11" y="11" width="5.5" height="5.5" rx="1"/></svg></span>
+          <span class="download-copy"><strong>Windows</strong><small>x64 · MSI 安装包</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="mac" data-asset="polysync-darwin-arm64" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-darwin-arm64">
-          <span class="os-icon apple" aria-hidden="true">●</span>
-          <span class="download-copy"><strong>macOS</strong><small>Apple Silicon</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="10" rx="1.8"/><path d="M2 16h16"/></svg></span>
+          <span class="download-copy"><strong>macOS</strong><small>Apple Silicon</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="mac" data-asset="polysync-darwin-amd64" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-darwin-amd64">
-          <span class="os-icon apple" aria-hidden="true">●</span>
-          <span class="download-copy"><strong>macOS</strong><small>Intel</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="10" rx="1.8"/><path d="M2 16h16"/></svg></span>
+          <span class="download-copy"><strong>macOS</strong><small>Intel</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="linux" data-asset="polysync-linux-amd64" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-linux-amd64">
-          <span class="os-icon linux" aria-hidden="true">⌁</span>
-          <span class="download-copy"><strong>Linux</strong><small>x64</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6l4 4-4 4m6 0h4"/></svg></span>
+          <span class="download-copy"><strong>Linux</strong><small>x64</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="linux" data-asset="polysync-linux-arm64" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-linux-arm64">
-          <span class="os-icon linux" aria-hidden="true">⌁</span>
-          <span class="download-copy"><strong>Linux</strong><small>ARM64</small></span><span class="arrow">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6l4 4-4 4m6 0h4"/></svg></span>
+          <span class="download-copy"><strong>Linux</strong><small>ARM64</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
         <a class="download-card" data-platform="android" data-asset="polysync-android-arm64-preview.apk" href="https://github.com/Leoforever123/Polysync/releases/download/v0.5.3/polysync-android-arm64-preview.apk">
-          <span class="os-icon" aria-hidden="true">A</span><span class="download-copy"><strong>Android 实验版</strong><small>Android 10+ · ARM64 · 可与 dev.4 并装</small></span><span class="arrow" aria-hidden="true">↓</span>
+          <span class="os-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="6" y="3" width="8" height="14" rx="2"/><path d="M9 14.5h2"/></svg></span>
+          <span class="download-copy"><strong>Android 实验版</strong><small>Android 10+ · ARM64 · 可与 dev.4 并装</small></span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10m-4-4l4 4 4-4"/></svg>
         </a>
       </div>
       <p id="no-platform-download" role="status" hidden>这个版本暂未提供所选平台的安装包。可切换平台，或查看<a href="https://github.com/Leoforever123/Polysync/releases">其他版本</a>。</p>
