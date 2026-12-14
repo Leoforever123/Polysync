@@ -55,8 +55,8 @@ Windows 安装版：打开 `polysync-windows-amd64.msi`，安装后从开始菜�
 Arch x86_64 用户可[添加签名软件源](docs/linux-installation.md#添加-polysync-软件源)，之后使用 `sudo pacman -Syu` 更新。Ubuntu 和 Arch 用户也可从 [官网下载页](https://leoforever123.github.io/Polysync/#downloads)或 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest)下载安装包。在下载目录打开终端：
 
 ```sh
-sudo apt install ./polysync_0.5.3-1_amd64.deb           # Ubuntu x86_64
-sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst   # Arch x86_64
+sudo apt install ./polysync_0.5.4-1_amd64.deb           # Ubuntu x86_64
+sudo pacman -U ./polysync-0.5.4-1-x86_64.pkg.tar.zst   # Arch x86_64
 ```
 
 Ubuntu ARM64 使用对应的 `_arm64.deb`。安装后可从应用菜单打开，或运行 `polysync -tray=false`。可用 `systemctl --user enable --now polysync.service` 启用后台服务。卸载保留个人数据。完整命令、依赖与验证范围见 [Linux 安装与更新](docs/linux-installation.md)。
@@ -97,7 +97,7 @@ Linux 或 macOS：
 
 从 Windows 复制 Linux/macOS 原始二进制后，需要先恢复执行权限：`chmod +x polysync-*`。
 
-在 Linux/WSL 中对上述二进制打包：`python3 scripts/package-linux.py --version 0.5.3 --format all`。需要 Python 3.11+、dpkg-deb 和 makepkg；也可单独指定 `--format deb` 或 `--format arch`。脚本校验 ELF 架构、静态链接以及构建生成的 `.build-info` 版本/哈希，输出安装包、离线 Arch 构建材料和独立的 `SHA256SUMS-linux-0.5.3-1-all.txt`。安装升级与交互验收见 [v0.5 验证记录](docs/experience-verification.md)。
+在 Linux/WSL 中对上述二进制打包：`python3 scripts/package-linux.py --version 0.5.4 --format all`。需要 Python 3.11+、dpkg-deb 和 makepkg；也可单独指定 `--format deb` 或 `--format arch`。脚本校验 ELF 架构、静态链接以及构建生成的 `.build-info` 版本/哈希，输出安装包、离线 Arch 构建材料和独立的 `SHA256SUMS-linux-0.5.4-1-all.txt`。安装升级与交互验收见 [v0.5 验证记录](docs/experience-verification.md)。
 
 ## 随传与新手引导
 
@@ -188,6 +188,7 @@ go run ./cmd/polysync -data-dir .cache/device-preview -listen 127.0.0.1:45323 -u
 npm install --prefix .cache/ui-tools --no-save --package-lock=false playwright
 $env:NODE_PATH = "$PWD/.cache/ui-tools/node_modules"
 node tests/ui.browser.cjs
+node tests/experience.browser.cjs
 ```
 
 截图保存在 `.cache/ui-review/`。浏览器测试中的设备和文件夹是测试夹具，不会创建真实同步配置。Windows Go 测试还会创建短暂托盘图标，验证双击和退出，需要可访问的桌面会话。

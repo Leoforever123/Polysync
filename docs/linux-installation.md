@@ -1,14 +1,14 @@
 # Linux 安装与更新
 
-Ubuntu amd64/arm64 提供 `.deb`。Arch x86_64 可添加 PolySync 的签名软件源，也可下载 `.pkg.tar.zst` 或离线 `PKGBUILD` 构建包。[官网下载页](https://leoforever123.github.io/Polysync/#downloads)和 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest)提供各平台安装包。以下手动下载示例使用 0.5.3、打包修订号 1。
+Ubuntu amd64/arm64 提供 `.deb`。Arch x86_64 可添加 PolySync 的签名软件源，也可下载 `.pkg.tar.zst` 或离线 `PKGBUILD` 构建包。[官网下载页](https://leoforever123.github.io/Polysync/#downloads)和 [GitHub Release](https://github.com/Leoforever123/Polysync/releases/latest)提供各平台安装包。以下手动下载示例使用 0.5.4、打包修订号 1。
 
 ## Ubuntu
 
-下载与你的架构匹配的包及同批 `SHA256SUMS-linux-0.5.3-1-all.txt`，核对对应文件的 SHA-256，然后安装：
+下载与你的架构匹配的包及同批 `SHA256SUMS-linux-0.5.4-1-all.txt`，核对对应文件的 SHA-256，然后安装：
 
 ```sh
-sudo apt install ./polysync_0.5.3-1_amd64.deb
-# ARM64 使用 polysync_0.5.3-1_arm64.deb
+sudo apt install ./polysync_0.5.4-1_amd64.deb
+# ARM64 使用 polysync_0.5.4-1_arm64.deb
 ```
 
 程序本身为静态 Go 可执行文件。菜单启动需要 systemd 用户会话、`xdg-utils` 和用于等待本地控制台就绪的 `curl`，包以 Recommends 声明；Arch 中列为可选依赖。原生文件选择器可选安装 `zenity` 或 `kdialog`。无图形界面也能直接运行后台核心。
@@ -42,10 +42,10 @@ Server = https://leoforever123.github.io/Polysync/arch/$arch
 从官网下载 `.pkg.tar.zst`，核对同批校验值后在下载目录执行下列命令。
 
 ```sh
-sudo pacman -U ./polysync-0.5.3-1-x86_64.pkg.tar.zst
+sudo pacman -U ./polysync-0.5.4-1-x86_64.pkg.tar.zst
 ```
 
-也可将 `polysync-0.5.3-1-arch-build.tar.gz` 解压到一个新目录，检查 `PKGBUILD` 后以普通用户构建安装：
+也可将 `polysync-0.5.4-1-arch-build.tar.gz` 解压到一个新目录，检查 `PKGBUILD` 后以普通用户构建安装：
 
 ```sh
 makepkg -si
@@ -139,18 +139,18 @@ systemctl --user daemon-reload
 
 ```sh
 python3 tests/linux-packaging.integration.py \
-  --old-dir /path/to/v0.4.0 --old-version 0.4.0 --new-version 0.5.3 \
+  --old-dir /path/to/v0.4.0 --old-version 0.4.0 --new-version 0.5.4 \
   --arch-repo https://leoforever123.github.io/Polysync/arch/x86_64 \
   --arch-key packaging/arch/polysync.asc
 ```
 
 ## 本地构建
 
-先运行 `scripts/build.sh 0.5.3` 或 PowerShell 的 `scripts/build.ps1` 构建带版本号的静态二进制，然后在 Linux/WSL 中执行：
+先运行 `scripts/build.sh 0.5.4` 或 PowerShell 的 `scripts/build.ps1` 构建带版本号的静态二进制，然后在 Linux/WSL 中执行：
 
 ```sh
-python3 scripts/package-linux.py --version 0.5.3 --format deb
-python3 scripts/package-linux.py --version 0.5.3 --format arch
+python3 scripts/package-linux.py --version 0.5.4 --format deb
+python3 scripts/package-linux.py --version 0.5.4 --format arch
 # 两套工具均已准备好时：--format all
 ```
 

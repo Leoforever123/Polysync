@@ -1,4 +1,4 @@
-param([string]$Version = "0.5.3", [switch]$SkipMSI)
+param([string]$Version = "0.5.4", [switch]$SkipMSI)
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $ProjectRoot "dist"
