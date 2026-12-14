@@ -441,11 +441,12 @@ func TestSteadyStateNoChangeSyncPreservesSubsequentEdits(t *testing.T) {
 	id := groupLink(t, "", a, b, model.RoleCollaborator, false)
 
 	beforeTime := a.s.store.LastSyncTime(id, b.id)
-	time.Sleep(15 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
 	for range 3 {
 		if err := a.s.SyncShare(t.Context(), id, false); err != nil {
 			t.Fatal(err)
 		}
+		verifyGroupApplied(t, b, id)
 	}
 	afterTime := a.s.store.LastSyncTime(id, b.id)
 	if !afterTime.After(beforeTime) {
@@ -563,16 +564,21 @@ func TestBatchedTransferProgressFlushesSmallEmptyAndMultiChunkFiles(t *testing.T
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		sent, err := a.s.transfers.Task(task.ID)
-		if err == nil && sent.State == "complete" {
+		if err == nil && sent.State == "failed" {
+			t.Fatalf("transfer failed: %s", sent.Message)
+		}
+		received := b.s.Transfers()
+		if err == nil && sent.State == "complete" && len(received) == 1 && received[0].State == "complete" {
 			if sent.Done != wantTotal || sent.Total != wantTotal {
 				t.Fatalf("sender done=%d total=%d want=%d", sent.Done, sent.Total, wantTotal)
 			}
 			break
 		}
-		if err == nil && sent.State == "failed" {
-			t.Fatalf("transfer failed: %s", sent.Message)
-		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	sentFinal, err := a.s.transfers.Task(task.ID)
+	if err != nil || sentFinal.State != "complete" || sentFinal.Done != wantTotal {
+		t.Fatalf("unexpected sender final task: err=%v task=%+v", err, sentFinal)
 	}
 	received := b.s.Transfers()
 	if len(received) != 1 || received[0].State != "complete" || received[0].Done != wantTotal {
@@ -698,12 +704,24 @@ func TestPromotedLegacyGroupAccumulatesStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, statErr := os.Stat(filepath.Join(b.dir, "seed.txt")); statErr == nil {
+	for {
+		aSt := a.s.Statuses()[share.ID]
+		bSt := b.s.Statuses()[share.ID]
+		if aSt.State == "synced" && bSt.State == "synced" {
+			aLock := a.s.lockFor(share.ID)
+			aLock.Lock()
+			aLock.Unlock()
+			bLock := b.s.lockFor(share.ID)
+			bLock.Lock()
+			bLock.Unlock()
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("initial legacy sync did not finish: A=%+v B=%+v", aSt, bSt)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	assertTestFile(t, b.dir, "seed.txt", "hello-legacy")
 	// Promote A's legacy share to a group with B as a Legacy member.
 	saved, ok := a.s.store.Share(share.ID)
 	if !ok {
