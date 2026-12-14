@@ -110,12 +110,23 @@ func TestStopCancelsOutgoingSync(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("outgoing sync prevented exit")
 	}
+	local.mu.RLock()
+	active := local.activeSync
+	local.mu.RUnlock()
+	if active != 0 {
+		t.Fatalf("Stop returned with activeSync=%d", active)
+	}
+	shareLock := local.lockFor("outgoing")
+	if !shareLock.TryLock() {
+		t.Fatal("Stop returned before outgoing sync released share lock")
+	}
+	shareLock.Unlock()
 	select {
 	case err := <-result:
 		if err == nil {
 			t.Fatal("interrupted sync reported success")
 		}
-	default:
+	case <-time.After(500 * time.Millisecond):
 		t.Fatal("Stop returned before outgoing sync finished")
 	}
 }
